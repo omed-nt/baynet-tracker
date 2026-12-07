@@ -32,6 +32,11 @@ const SIMULATED_WAYPOINTS = [
   { lat: -6.497291, lng: 107.501406 },
 ];
 
+// Parameter Kalibrasi Presisi GPS Real-Time
+const MAX_ACCURACY_METERS = 25; // Tolak sinyal Wi-Fi/BTS dengan radius error > 25m
+const STATIC_DEADZONE_METERS = 4.5; // Anti-drift saat diam agar jarak tidak jalan sendiri
+const MOVING_DEADZONE_METERS = 2.5; // Ambang presisi saat bergerak
+
 function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -86,16 +91,92 @@ export default function App() {
   const [currentPos, setCurrentPos] = useState(DEFAULT_CENTER);
   const [routePath, setRoutePath] = useState([DEFAULT_CENTER]);
   const [gpsStatusText, setGpsStatusText] = useState("Simulasi GPS Aktif");
+  const [gpsAccuracy, setGpsAccuracy] = useState(null);
 
   const simIndexRef = useRef(0);
   const simProgressRef = useRef(0);
   const watchIdRef = useRef(null);
+  const wakeLockRef = useRef(null);
 
-  // Sinkronisasi posisi GPS Teknisi ke Supabase secara real-time
+  // Refs untuk mencegah reset listener GPS dan menjaga akurasi filter
+  const statusRef = useRef(status);
+  const activityModeRef = useRef(activityMode);
+  const distanceKmRef = useRef(distanceKm);
+  const speedKmhRef = useRef(currentSpeedKmh);
+  const lastFilteredPosRef = useRef(null);
+  const hasRealGpsLockRef = useRef(false);
+  const lastMovementTimeRef = useRef(0);
+  const lastSupabaseSyncRef = useRef(0);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    activityModeRef.current = activityMode;
+  }, [activityMode]);
+
+  useEffect(() => {
+    distanceKmRef.current = distanceKm;
+  }, [distanceKm]);
+
+  useEffect(() => {
+    speedKmhRef.current = currentSpeedKmh;
+  }, [currentSpeedKmh]);
+
+  // Jaga layar tetap menyala selama sesi berjalan agar Chrome Android tidak membatasi GPS
+  useEffect(() => {
+    let aktif = true;
+
+    const mintaWakeLock = async () => {
+      if (status !== "running" || !("wakeLock" in navigator)) return;
+      try {
+        wakeLockRef.current = await navigator.wakeLock.request("screen");
+      } catch {
+        // Abaikan jika baterai lemah atau dibatasi sistem
+      }
+    };
+
+    const lepasWakeLock = async () => {
+      if (wakeLockRef.current) {
+        try {
+          await wakeLockRef.current.release();
+        } catch {
+          // Abaikan
+        }
+        wakeLockRef.current = null;
+      }
+    };
+
+    if (status === "running") {
+      mintaWakeLock();
+    } else {
+      lepasWakeLock();
+    }
+
+    const handleVisibility = () => {
+      if (aktif && document.visibilityState === "visible" && statusRef.current === "running") {
+        mintaWakeLock();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      aktif = false;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      lepasWakeLock();
+    };
+  }, [status]);
+
+  // Sinkronisasi posisi GPS Teknisi ke Supabase (dibatasi tiap 3 detik agar hemat kuota & akurat)
   useEffect(() => {
     if (!akunSesi || akunSesi.role !== "teknisi") return;
 
+    const now = Date.now();
+    const jeda = now - lastSupabaseSyncRef.current;
+
     const kirimPosisiLive = async () => {
+      lastSupabaseSyncRef.current = Date.now();
       await supabase.from("live_tracking").upsert({
         teknisi_id: akunSesi.id,
         nama: akunSesi.nama,
@@ -103,23 +184,31 @@ export default function App() {
         mode: activityMode,
         lat: currentPos.lat,
         lng: currentPos.lng,
-        kecepatan: currentSpeedKmh,
-        jarak_sesi_km: Number(distanceKm.toFixed(2)),
+        kecepatan: speedKmhRef.current,
+        jarak_sesi_km: Number(distanceKmRef.current.toFixed(2)),
         status: status,
         updated_at: new Date().toISOString(),
       });
     };
 
-    kirimPosisiLive();
+    if (jeda >= 3000) {
+      kirimPosisiLive();
+    } else {
+      const timer = setTimeout(kirimPosisiLive, 3000 - jeda);
+      return () => clearTimeout(timer);
+    }
   }, [akunSesi, currentPos, status, activityMode]);
 
-  // Real Browser GPS Tracking
+  // Real Browser GPS Tracking dengan Filter Akurasi, EMA Smoothing & Anti-Drift
   useEffect(() => {
     if (isSimulation) {
       if (watchIdRef.current !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
       }
+      lastFilteredPosRef.current = null;
+      hasRealGpsLockRef.current = false;
+      setGpsAccuracy(null);
       setGpsStatusText("Simulasi GPS Aktif");
       return;
     }
@@ -129,33 +218,123 @@ export default function App() {
       return;
     }
 
-    setGpsStatusText("Mencari Sinyal GPS...");
+    setGpsStatusText("Mencari Sinyal Satelit...");
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
-        const { latitude, longitude, speed } = pos.coords;
-        const nextCoord = { lat: latitude, lng: longitude };
-        setGpsStatusText("GPS Real-Time Terkunci");
+        const { latitude, longitude, accuracy, speed } = pos.coords;
+        const now = pos.timestamp || Date.now();
+        const accMeter = typeof accuracy === "number" ? Math.round(accuracy) : null;
 
-        setCurrentPos((prev) => {
-          if (status === "running") {
-            const deltaKm = calculateDistanceKm(prev.lat, prev.lng, nextCoord.lat, nextCoord.lng);
-            if (deltaKm > 0.002 && deltaKm < 0.5) {
-              setDistanceKm((d) => d + deltaKm);
-              setRoutePath((path) => [...path, nextCoord]);
-            }
-            if (typeof speed === "number" && speed >= 0) {
-              setCurrentSpeedKmh(Number((speed * 3.6).toFixed(1)));
-            }
-          } else if (status === "idle") {
-            setRoutePath([nextCoord]);
+        if (accMeter !== null) {
+          setGpsAccuracy(accMeter);
+        }
+
+        // 1. Kunci titik awal jika akurasi masih wajar (<= 45m) agar peta langsung ke lokasi asli
+        if (!hasRealGpsLockRef.current) {
+          if (accMeter !== null && accMeter > 45) {
+            setGpsStatusText(`Menunggu Sinyal Presisi (±${accMeter}m)...`);
+            return;
           }
-          return nextCoord;
-        });
+
+          const initialCoord = {
+            lat: Number(latitude.toFixed(6)),
+            lng: Number(longitude.toFixed(6)),
+          };
+          hasRealGpsLockRef.current = true;
+          lastFilteredPosRef.current = { ...initialCoord, timestamp: now };
+          lastMovementTimeRef.current = now;
+          setCurrentPos(initialCoord);
+          setRoutePath([initialCoord]);
+          setGpsStatusText(
+            accMeter !== null ? `GPS Terkunci (±${accMeter}m)` : "GPS Real-Time Terkunci"
+          );
+          return;
+        }
+
+        // 2. Tolak data buram/loncat dari Wi-Fi atau BTS (> 25 meter)
+        if (accMeter !== null && accMeter > MAX_ACCURACY_METERS) {
+          setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
+          return;
+        }
+
+        setGpsStatusText(
+          accMeter !== null ? `GPS Terkunci (±${accMeter}m)` : "GPS Real-Time Terkunci"
+        );
+
+        // 3. Exponential Moving Average (EMA) untuk meredam jitter satelit
+        const prevFiltered = lastFilteredPosRef.current;
+        const alpha =
+          accMeter !== null && accMeter <= 8
+            ? 0.7
+            : accMeter !== null && accMeter <= 15
+            ? 0.5
+            : 0.35;
+
+        const smoothLat = prevFiltered.lat + alpha * (latitude - prevFiltered.lat);
+        const smoothLng = prevFiltered.lng + alpha * (longitude - prevFiltered.lng);
+
+        const deltaKm = calculateDistanceKm(
+          prevFiltered.lat,
+          prevFiltered.lng,
+          smoothLat,
+          smoothLng
+        );
+        const deltaMeter = deltaKm * 1000;
+        const deltaSec = Math.max((now - prevFiltered.timestamp) / 1000, 0.5);
+
+        // 4. Hitung kecepatan valid (prioritaskan sensor GPS, fallback jarak/waktu)
+        const sensorSpeedKmh =
+          typeof speed === "number" && speed >= 0 ? speed * 3.6 : null;
+        const calcSpeedKmh = (deltaKm / deltaSec) * 3600;
+        const effectiveSpeedKmh =
+          sensorSpeedKmh !== null ? sensorSpeedKmh : calcSpeedKmh;
+
+        // Abaikan teleportasi/glitch GPS yang melebihi batas kecepatan wajar
+        const maxRealisticKmh = activityModeRef.current === "Pelari" ? 32 : 140;
+        if (calcSpeedKmh > maxRealisticKmh && deltaMeter > 15) {
+          return;
+        }
+
+        // 5. Deadzone Anti-Drift: tahan titik jika pergeseran di bawah ambang batas
+        const sedangBergerak =
+          sensorSpeedKmh !== null
+            ? sensorSpeedKmh >= 2.5
+            : deltaMeter >= STATIC_DEADZONE_METERS;
+        const ambangMeter = sedangBergerak
+          ? MOVING_DEADZONE_METERS
+          : STATIC_DEADZONE_METERS;
+
+        if (deltaMeter < ambangMeter) {
+          if (statusRef.current === "running" && now - lastMovementTimeRef.current > 3500) {
+            setCurrentSpeedKmh(0);
+          }
+          return;
+        }
+
+        const nextCoord = {
+          lat: Number(smoothLat.toFixed(6)),
+          lng: Number(smoothLng.toFixed(6)),
+        };
+
+        lastFilteredPosRef.current = { ...nextCoord, timestamp: now };
+        lastMovementTimeRef.current = now;
+        setCurrentPos(nextCoord);
+
+        if (statusRef.current === "running") {
+          setDistanceKm((d) => d + deltaKm);
+          setRoutePath((path) => [...path, nextCoord]);
+          const finalSpeed = Number(
+            Math.min(effectiveSpeedKmh, maxRealisticKmh).toFixed(1)
+          );
+          setCurrentSpeedKmh(finalSpeed);
+        } else if (statusRef.current === "idle") {
+          setRoutePath([nextCoord]);
+        }
       },
       (err) => {
         setGpsStatusText(`Izin GPS: ${err.message || "Ditolak"}`);
       },
-      { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
     );
 
     return () => {
@@ -164,7 +343,7 @@ export default function App() {
         watchIdRef.current = null;
       }
     };
-  }, [isSimulation, status]);
+  }, [isSimulation]);
 
   // Timer & GPS Simulation Loop
   useEffect(() => {
@@ -220,9 +399,19 @@ export default function App() {
       setElapsedSeconds(0);
       simIndexRef.current = 0;
       simProgressRef.current = 0;
-      const startPoint = isSimulation ? DEFAULT_CENTER : currentPos;
-      setCurrentPos(startPoint);
-      setRoutePath([startPoint]);
+
+      if (isSimulation) {
+        setCurrentPos(DEFAULT_CENTER);
+        setRoutePath([DEFAULT_CENTER]);
+      } else if (hasRealGpsLockRef.current) {
+        lastFilteredPosRef.current = {
+          ...currentPos,
+          timestamp: Date.now(),
+        };
+        setRoutePath([currentPos]);
+      } else {
+        setRoutePath([]);
+      }
     }
     setStatus("running");
   };
@@ -355,7 +544,11 @@ export default function App() {
               <p className="text-[11px] text-teal-300/70 flex items-center gap-1">
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
-                    status === "running" ? "bg-[#5EEAD4] animate-ping" : "bg-emerald-400"
+                    !isSimulation && gpsAccuracy !== null && gpsAccuracy > MAX_ACCURACY_METERS
+                      ? "bg-amber-400 animate-pulse"
+                      : status === "running"
+                      ? "bg-[#5EEAD4] animate-ping"
+                      : "bg-emerald-400"
                   }`}
                 />
                 {gpsStatusText}
@@ -389,9 +582,20 @@ export default function App() {
                   lng={currentPos.lng}
                   jalur={routePath.map((p) => [p.lat, p.lng])}
                   onLokasiDitemukan={(latBaru, lngBaru) => {
+                    const titikBaru = {
+                      lat: Number(latBaru.toFixed(6)),
+                      lng: Number(lngBaru.toFixed(6)),
+                    };
                     setIsSimulation(false);
-                    setCurrentPos({ lat: latBaru, lng: lngBaru });
-                    setRoutePath([{ lat: latBaru, lng: lngBaru }]);
+                    hasRealGpsLockRef.current = true;
+                    lastFilteredPosRef.current = {
+                      ...titikBaru,
+                      timestamp: Date.now(),
+                    };
+                    setCurrentPos(titikBaru);
+                    if (statusRef.current !== "running") {
+                      setRoutePath([titikBaru]);
+                    }
                   }}
                 />
 
