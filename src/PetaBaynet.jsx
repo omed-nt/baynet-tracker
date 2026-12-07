@@ -90,6 +90,10 @@ export default function PetaBaynet({
   const tileLayerRef = useRef(null);
   const armadaLayerGroupRef = useRef(null);
   const svCoverageLayerRef = useRef(null);
+
+  // Layer titik biru + lingkaran radius akurasi ala Share Lokasi WhatsApp
+  const myLocationMarkerRef = useRef(null);
+  const myLocationCircleRef = useRef(null);
   const lastFokusTsRef = useRef(fokusPos?.ts ?? null);
 
   const storageKeyViewport = enableStreetView
@@ -140,6 +144,7 @@ export default function PetaBaynet({
 
   const [menuLapisanBuka, setMenuLapisanBuka] = useState(false);
   const [sedangMencariLokasi, setSedangMencariLokasi] = useState(false);
+  const [sedangMengikutiLokasi, setSedangMengikutiLokasi] = useState(false);
   const [pesanErrorLokasi, setPesanErrorLokasi] = useState("");
 
   // State Drag & Drop Pegman + Full Overlay Street View
@@ -162,7 +167,7 @@ export default function PetaBaynet({
     }
   }, [streetViewTarget]);
 
-  // Inisialisasi Peta Leaflet
+  // Inisialisasi Peta Leaflet dengan maxZoom: 20 agar bisa zoom-in dekat
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return;
 
@@ -173,6 +178,8 @@ export default function PetaBaynet({
     const map = L.map(mapContainerRef.current, {
       center: centerAwal,
       zoom: zoomAwal,
+      maxZoom: 20,
+      zoomSnap: 0.5,
       zoomControl: false,
     });
 
@@ -192,15 +199,21 @@ export default function PetaBaynet({
       }
     };
 
+    const hentikanAutoFollow = () => {
+      setSedangMengikutiLokasi(false);
+    };
+
     map.on("moveend", simpanViewport);
+    map.on("dragstart", hentikanAutoFollow);
+
     armadaLayerGroupRef.current = L.layerGroup().addTo(map);
 
     if (showDefaultMarker) {
       const titikIcon = L.divIcon({
         className: "custom-gps-marker",
-        html: `<div style="width:16px;height:16px;background:#5EEAD4;border:3px solid #0D1B1E;border-radius:50%;box-shadow:0 0 12px #5EEAD4;"></div>`,
-        iconSize: [16, 16],
-        iconAnchor: [8, 8],
+        html: `<div style="width:18px;height:18px;background:#38BDF8;border:3px solid #FFFFFF;border-radius:50%;box-shadow:0 0 0 4px rgba(56,189,248,0.35), 0 4px 10px rgba(0,0,0,0.45);"></div>`,
+        iconSize: [18, 18],
+        iconAnchor: [9, 9],
       });
       markerRef.current = L.marker([lat, lng], { icon: titikIcon }).addTo(map);
     }
@@ -214,9 +227,12 @@ export default function PetaBaynet({
 
     return () => {
       map.off("moveend", simpanViewport);
+      map.off("dragstart", hentikanAutoFollow);
       map.remove();
       mapInstanceRef.current = null;
       tileLayerRef.current = null;
+      myLocationMarkerRef.current = null;
+      myLocationCircleRef.current = null;
     };
   }, []);
 
@@ -255,12 +271,20 @@ export default function PetaBaynet({
 
   // Update posisi single tracker (Mode Teknisi)
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
     if (markerRef.current) markerRef.current.setLatLng([lat, lng]);
+    if (myLocationCircleRef.current && showDefaultMarker) {
+      myLocationCircleRef.current.setLatLng([lat, lng]);
+    }
     if (polylineRef.current && jalur.length > 0) {
       polylineRef.current.setLatLngs(jalur);
     }
-  }, [lat, lng, jalur]);
+    if (sedangMengikutiLokasi && showDefaultMarker) {
+      map.panTo([lat, lng], { animate: true, duration: 0.5 });
+    }
+  }, [lat, lng, jalur, sedangMengikutiLokasi, showDefaultMarker]);
 
   // Render Marker Armada Teknisi (Mode Operator)
   useEffect(() => {
@@ -311,8 +335,10 @@ export default function PetaBaynet({
     if (fokusPos.ts && fokusPos.ts === lastFokusTsRef.current) return;
 
     lastFokusTsRef.current = fokusPos.ts ?? Date.now();
-    map.flyTo([Number(fokusPos.lat), Number(fokusPos.lng)], 18, {
-      duration: 1.1,
+    setSedangMengikutiLokasi(false);
+    map.stop();
+    map.flyTo([Number(fokusPos.lat), Number(fokusPos.lng)], 18.5, {
+      duration: 1.0,
     });
   }, [fokusPos]);
 
@@ -465,7 +491,48 @@ export default function PetaBaynet({
     setTimeout(() => setKoordinatTersalin(false), 2000);
   };
 
-  // Pencarian Lokasi 2 Tahap (Satelit Presisi -> Fallback Wi-Fi/Jaringan Google seperti WhatsApp)
+  // Gambar Titik Biru + Lingkaran Radius Akurasi + Zoom Mendekat ala Share Lokasi WhatsApp
+  const gambarIndikatorLokasiSaya = (map, latBaru, lngBaru, akurasiMeter) => {
+    const radiusValid =
+      Number.isFinite(akurasiMeter) && akurasiMeter > 0
+        ? Math.min(akurasiMeter, 150)
+        : 25;
+
+    if (myLocationCircleRef.current) {
+      myLocationCircleRef.current.setLatLng([latBaru, lngBaru]);
+      myLocationCircleRef.current.setRadius(radiusValid);
+    } else {
+      myLocationCircleRef.current = L.circle([latBaru, lngBaru], {
+        radius: radiusValid,
+        color: "#38BDF8",
+        weight: 1.5,
+        opacity: 0.75,
+        fillColor: "#38BDF8",
+        fillOpacity: 0.16,
+        interactive: false,
+      }).addTo(map);
+    }
+
+    if (markerRef.current) {
+      markerRef.current.setLatLng([latBaru, lngBaru]);
+    } else {
+      if (myLocationMarkerRef.current) {
+        myLocationMarkerRef.current.setLatLng([latBaru, lngBaru]);
+      } else {
+        const titikSayaIcon = L.divIcon({
+          className: "baynet-my-location-dot",
+          html: `<div style="width:18px;height:18px;background:#38BDF8;border:3px solid #FFFFFF;border-radius:50%;box-shadow:0 0 0 5px rgba(56,189,248,0.35), 0 4px 10px rgba(0,0,0,0.45);"></div>`,
+          iconSize: [18, 18],
+          iconAnchor: [9, 9],
+        });
+        myLocationMarkerRef.current = L.marker([latBaru, lngBaru], {
+          icon: titikSayaIcon,
+          zIndexOffset: 900,
+        }).addTo(map);
+      }
+    }
+  };
+
   const handleLokasiTerkini = () => {
     if (!navigator.geolocation) {
       setPesanErrorLokasi("Browser tidak mendukung GPS.");
@@ -481,12 +548,23 @@ export default function PetaBaynet({
       const akurasiBaru = pos.coords.accuracy;
 
       setSedangMencariLokasi(false);
+      setSedangMengikutiLokasi(true);
       setPesanErrorLokasi("");
 
-      if (mapInstanceRef.current) {
-        if (markerRef.current) markerRef.current.setLatLng([latBaru, lngBaru]);
-        mapInstanceRef.current.flyTo([latBaru, lngBaru], 18, { duration: 0.9 });
+      const map = mapInstanceRef.current;
+      if (map) {
+        gambarIndikatorLokasiSaya(map, latBaru, lngBaru, akurasiBaru);
+
+        // Zoom mendekat otomatis ke level gedung/jalan (19) seperti Share Lock WhatsApp
+        const targetZoom = akurasiBaru && akurasiBaru > 65 ? 18 : 19;
+        map.invalidateSize();
+        map.stop();
+        map.flyTo([latBaru, lngBaru], targetZoom, {
+          animate: true,
+          duration: 0.85,
+        });
       }
+
       if (onLokasiDitemukan) {
         onLokasiDitemukan(latBaru, lngBaru, akurasiBaru);
       }
@@ -502,7 +580,7 @@ export default function PetaBaynet({
       setTimeout(() => setPesanErrorLokasi(""), 4500);
     };
 
-    // Tahap 1: Coba satelit presisi tinggi (4.5 detik)
+    // Tahap 1: Satelit presisi tinggi (4.5 detik)
     navigator.geolocation.getCurrentPosition(
       terapkanLokasi,
       (err) => {
@@ -510,7 +588,7 @@ export default function PetaBaynet({
           tanganiGagalTotal(err);
           return;
         }
-        // Tahap 2: Fallback ke Wi-Fi/BTS Fused Location (cepat di dalam ruangan)
+        // Tahap 2: Fallback Wi-Fi/BTS Fused Location (cepat di dalam ruangan)
         navigator.geolocation.getCurrentPosition(
           terapkanLokasi,
           tanganiGagalTotal,
@@ -707,7 +785,11 @@ export default function PetaBaynet({
           <button
             type="button"
             onClick={handleLokasiTerkini}
-            className="flex items-center gap-1.5 rounded-xl border border-[#5EEAD4]/50 bg-[#0D1B1E]/95 px-3 py-2 text-xs font-semibold text-[#5EEAD4] shadow-lg transition-all hover:bg-[#15282D] active:scale-95"
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold shadow-lg transition-all active:scale-95 ${
+              sedangMengikutiLokasi
+                ? "border-sky-400 bg-sky-500 text-[#0D1B1E] font-bold shadow-sky-500/30"
+                : "border-[#5EEAD4]/50 bg-[#0D1B1E]/95 text-[#5EEAD4] hover:bg-[#15282D]"
+            }`}
           >
             <Navigation className={`h-3.5 w-3.5 ${sedangMencariLokasi ? "animate-spin" : ""}`} />
             <span>{sedangMencariLokasi ? "Mencari..." : "Lokasi Terkini"}</span>
