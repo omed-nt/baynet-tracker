@@ -19,6 +19,7 @@ import {
   User,
   Activity,
   LogOut,
+  Fuel,
 } from "lucide-react";
 
 const DEFAULT_CENTER = { lat: -6.497291, lng: 107.501406 };
@@ -37,6 +38,9 @@ const MAX_ACCURACY_TRACKING_METERS = 30; // Filter presisi saat merekam rute per
 const MAX_ACCURACY_IDLE_METERS = 80; // Izinkan titik Wi-Fi/GNSS (±50-65m) saat standby/indoors
 const STATIC_DEADZONE_METERS = 4.5; // Anti-drift saat diam
 const MOVING_DEADZONE_METERS = 2.5; // Ambang presisi saat bergerak
+
+// Rasio Konsumsi BBM Mode Motor: 1 Liter per 20 KM
+const KONSUMSI_BBM_KM_PER_LITER = 20;
 
 function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -451,6 +455,10 @@ export default function App() {
         elapsedSeconds > 0
           ? ((distanceKm / elapsedSeconds) * 3600).toFixed(1)
           : "0.0";
+      const bbmLiter =
+        activityMode === "Pesepeda Motor"
+          ? Number((distanceKm / KONSUMSI_BBM_KM_PER_LITER).toFixed(2))
+          : 0;
 
       const sesiBaru = {
         id: Date.now(),
@@ -468,6 +476,7 @@ export default function App() {
         jarak: Number(distanceKm.toFixed(2)),
         jarakKm: Number(distanceKm.toFixed(2)),
         detikDurasi: elapsedSeconds,
+        estimasiBbmLiter: bbmLiter,
       };
 
       setRiwayatPerjalanan((prev) => {
@@ -520,6 +529,12 @@ export default function App() {
       };
     }
   }, [activityMode, currentSpeedKmh, distanceKm, elapsedSeconds]);
+
+  // Hitung estimasi liter bensin (1 liter per 20 km untuk Motor)
+  const estimasiBbmLiter = useMemo(() => {
+    if (activityMode !== "Pesepeda Motor") return 0;
+    return distanceKm / KONSUMSI_BBM_KM_PER_LITER;
+  }, [activityMode, distanceKm]);
 
   const handleLoginSesi = (sesi) => {
     sessionStorage.setItem("baynet_role_session", JSON.stringify(sesi));
@@ -751,6 +766,33 @@ export default function App() {
                     </p>
                   </div>
                 </div>
+
+                {/* Estimasi Konsumsi Bensin Khusus Mode Motor (1 Liter / 20 KM) */}
+                {activityMode === "Pesepeda Motor" && (
+                  <div className="flex items-center justify-between rounded-xl bg-[#0D1B1E]/80 border border-amber-500/30 px-3 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+                        <Fuel className="w-3.5 h-3.5 text-amber-400" />
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-bold text-amber-300 leading-tight">
+                          Estimasi Bensin
+                        </p>
+                        <p className="text-[10px] text-teal-300/70">
+                          Rasio 1 Liter / {KONSUMSI_BBM_KM_PER_LITER} KM
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-base font-extrabold text-white tabular-nums">
+                        {estimasiBbmLiter.toFixed(2)}
+                      </span>{" "}
+                      <span className="text-[11px] font-bold text-amber-400">
+                        LITER
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 {/* PLAY / PAUSE / STOP BUTTON CONTROLS */}
                 <div className="flex items-center gap-3 pt-1">
