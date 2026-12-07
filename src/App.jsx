@@ -1,0 +1,617 @@
+import { supabase } from "./supabaseClient";
+import HalamanPilihPeran from "./HalamanPilihPeran";
+import HalamanOperator from "./HalamanOperator";
+import HalamanAkun from "./HalamanAkun";
+import HalamanAkumulasi from "./HalamanAkumulasi";
+import PetaBaynet from "./PetaBaynet";
+import React, { useState, useEffect, useRef, useMemo } from "react";
+import {
+  Play,
+  Pause,
+  Square,
+  Navigation,
+  MapPin,
+  Footprints,
+  Bike,
+  Clock,
+  Gauge,
+  TrendingUp,
+  User,
+  Activity,
+  LogOut,
+} from "lucide-react";
+
+const DEFAULT_CENTER = { lat: -6.497291, lng: 107.501406 };
+
+const SIMULATED_WAYPOINTS = [
+  { lat: -6.497291, lng: 107.501406 },
+  { lat: -6.496850, lng: 107.502150 },
+  { lat: -6.496100, lng: 107.502800 },
+  { lat: -6.495400, lng: 107.502100 },
+  { lat: -6.496200, lng: 107.501100 },
+  { lat: -6.497291, lng: 107.501406 },
+];
+
+function calculateDistanceKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function formatDuration(totalSeconds) {
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  return [hrs, mins, secs].map((v) => String(v).padStart(2, "0")).join(":");
+}
+
+export default function App() {
+  const [akunSesi, setAkunSesi] = useState(() => {
+    try {
+      const saved =
+        sessionStorage.getItem("baynet_role_session") ||
+        localStorage.getItem("baynet_role_session");
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [activeTab, setActiveTab] = useState("tracker");
+  const [riwayatPerjalanan, setRiwayatPerjalanan] = useState(() => {
+    try {
+      const tersimpan = localStorage.getItem("baynet_riwayat");
+      return tersimpan ? JSON.parse(tersimpan) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [activityMode, setActivityMode] = useState("Pelari");
+  const [status, setStatus] = useState("idle");
+  const [isSimulation, setIsSimulation] = useState(true);
+
+  const [distanceKm, setDistanceKm] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [currentSpeedKmh, setCurrentSpeedKmh] = useState(0);
+
+  const [currentPos, setCurrentPos] = useState(DEFAULT_CENTER);
+  const [routePath, setRoutePath] = useState([DEFAULT_CENTER]);
+  const [gpsStatusText, setGpsStatusText] = useState("Simulasi GPS Aktif");
+
+  const simIndexRef = useRef(0);
+  const simProgressRef = useRef(0);
+  const watchIdRef = useRef(null);
+
+  // Sinkronisasi posisi GPS Teknisi ke Supabase secara real-time
+  useEffect(() => {
+    if (!akunSesi || akunSesi.role !== "teknisi") return;
+
+    const kirimPosisiLive = async () => {
+      await supabase.from("live_tracking").upsert({
+        teknisi_id: akunSesi.id,
+        nama: akunSesi.nama,
+        divisi: akunSesi.divisi,
+        mode: activityMode,
+        lat: currentPos.lat,
+        lng: currentPos.lng,
+        kecepatan: currentSpeedKmh,
+        jarak_sesi_km: Number(distanceKm.toFixed(2)),
+        status: status,
+        updated_at: new Date().toISOString(),
+      });
+    };
+
+    kirimPosisiLive();
+  }, [akunSesi, currentPos, status, activityMode]);
+
+  // Real Browser GPS Tracking
+  useEffect(() => {
+    if (isSimulation) {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      setGpsStatusText("Simulasi GPS Aktif");
+      return;
+    }
+
+    if (!("geolocation" in navigator)) {
+      setGpsStatusText("GPS Browser Tidak Didukung");
+      return;
+    }
+
+    setGpsStatusText("Mencari Sinyal GPS...");
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude, longitude, speed } = pos.coords;
+        const nextCoord = { lat: latitude, lng: longitude };
+        setGpsStatusText("GPS Real-Time Terkunci");
+
+        setCurrentPos((prev) => {
+          if (status === "running") {
+            const deltaKm = calculateDistanceKm(prev.lat, prev.lng, nextCoord.lat, nextCoord.lng);
+            if (deltaKm > 0.002 && deltaKm < 0.5) {
+              setDistanceKm((d) => d + deltaKm);
+              setRoutePath((path) => [...path, nextCoord]);
+            }
+            if (typeof speed === "number" && speed >= 0) {
+              setCurrentSpeedKmh(Number((speed * 3.6).toFixed(1)));
+            }
+          } else if (status === "idle") {
+            setRoutePath([nextCoord]);
+          }
+          return nextCoord;
+        });
+      },
+      (err) => {
+        setGpsStatusText(`Izin GPS: ${err.message || "Ditolak"}`);
+      },
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+    );
+
+    return () => {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, [isSimulation, status]);
+
+  // Timer & GPS Simulation Loop
+  useEffect(() => {
+    if (status !== "running") {
+      if (status === "idle") setCurrentSpeedKmh(0);
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setElapsedSeconds((sec) => sec + 1);
+
+      if (isSimulation) {
+        const isRunner = activityMode === "Pelari";
+        const minSpeed = isRunner ? 8.0 : 35.0;
+        const maxSpeed = isRunner ? 12.5 : 65.0;
+        const simulatedSpeed = Number(
+          (minSpeed + Math.random() * (maxSpeed - minSpeed)).toFixed(1)
+        );
+        setCurrentSpeedKmh(simulatedSpeed);
+
+        const stepKm = simulatedSpeed / 3600;
+        setDistanceKm((d) => d + stepKm);
+
+        const currentIdx = simIndexRef.current;
+        const nextIdx = (currentIdx + 1) % SIMULATED_WAYPOINTS.length;
+        const p1 = SIMULATED_WAYPOINTS[currentIdx];
+        const p2 = SIMULATED_WAYPOINTS[nextIdx];
+        const segmentKm = Math.max(calculateDistanceKm(p1.lat, p1.lng, p2.lat, p2.lng), 0.02);
+
+        simProgressRef.current += stepKm / segmentKm;
+        if (simProgressRef.current >= 1) {
+          simProgressRef.current = 0;
+          simIndexRef.current = nextIdx;
+        }
+
+        const t = simProgressRef.current;
+        const interpPos = {
+          lat: Number((p1.lat + (p2.lat - p1.lat) * t).toFixed(6)),
+          lng: Number((p1.lng + (p2.lng - p1.lng) * t).toFixed(6)),
+        };
+
+        setCurrentPos(interpPos);
+        setRoutePath((prev) => [...prev, interpPos]);
+      }
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [status, isSimulation, activityMode]);
+
+  const handleStartOrResume = () => {
+    if (status === "idle") {
+      setDistanceKm(0);
+      setElapsedSeconds(0);
+      simIndexRef.current = 0;
+      simProgressRef.current = 0;
+      const startPoint = isSimulation ? DEFAULT_CENTER : currentPos;
+      setCurrentPos(startPoint);
+      setRoutePath([startPoint]);
+    }
+    setStatus("running");
+  };
+
+  const handlePause = () => {
+    setStatus("paused");
+    setCurrentSpeedKmh(0);
+  };
+
+  const handleStopAndSave = async () => {
+    if (distanceKm > 0) {
+      const jam = String(Math.floor(elapsedSeconds / 3600)).padStart(2, "0");
+      const menit = String(Math.floor((elapsedSeconds % 3600) / 60)).padStart(2, "0");
+      const detik = String(elapsedSeconds % 60).padStart(2, "0");
+      const rataRataKmh =
+        elapsedSeconds > 0
+          ? ((distanceKm / elapsedSeconds) * 3600).toFixed(1)
+          : "0.0";
+
+      const sesiBaru = {
+        id: Date.now(),
+        mode: activityMode,
+        waktu:
+          new Date().toLocaleTimeString("id-ID", {
+            hour: "2-digit",
+            minute: "2-digit",
+          }) + " WIB",
+        rute: isSimulation
+          ? "Simulasi Rute BAYNET Purwakarta"
+          : "Pelacakan GPS Lapangan",
+        durasi: `${jam}:${menit}:${detik}`,
+        kecepatan: `${rataRataKmh} KM/J`,
+        jarak: Number(distanceKm.toFixed(2)),
+        jarakKm: Number(distanceKm.toFixed(2)),
+        detikDurasi: elapsedSeconds,
+      };
+
+      setRiwayatPerjalanan((prev) => {
+        const terbaru = [sesiBaru, ...prev];
+        localStorage.setItem("baynet_riwayat", JSON.stringify(terbaru));
+        localStorage.removeItem("baynet_reset_aktif");
+        return terbaru;
+      });
+
+      if (akunSesi && akunSesi.role === "teknisi") {
+        await supabase.from("riwayat_perjalanan").insert({
+          id: sesiBaru.id,
+          teknisi_id: akunSesi.id,
+          nama_teknisi: akunSesi.nama,
+          mode: sesiBaru.mode,
+          rute: sesiBaru.rute,
+          durasi: sesiBaru.durasi,
+          durasi_detik: sesiBaru.detikDurasi,
+          kecepatan: sesiBaru.kecepatan,
+          jarak_km: sesiBaru.jarak,
+        });
+      }
+    }
+
+    setStatus("idle");
+    setDistanceKm(0);
+    setElapsedSeconds(0);
+    setCurrentSpeedKmh(0);
+    setRoutePath([currentPos]);
+  };
+
+  const secondaryMetric = useMemo(() => {
+    if (activityMode === "Pelari") {
+      if (currentSpeedKmh <= 0.5) return { label: "PACE LARI", value: "--:--", unit: "MIN/KM" };
+      const paceMin = 60 / currentSpeedKmh;
+      const mins = Math.floor(paceMin);
+      const secs = Math.round((paceMin - mins) * 60);
+      return {
+        label: "PACE LARI",
+        value: `${mins}:${String(secs).padStart(2, "0")}`,
+        unit: "MIN/KM",
+      };
+    } else {
+      const avg =
+        elapsedSeconds > 0 ? (distanceKm / (elapsedSeconds / 3600)).toFixed(1) : "0.0";
+      return {
+        label: "RATA-RATA",
+        value: avg,
+        unit: "KM/J",
+      };
+    }
+  }, [activityMode, currentSpeedKmh, distanceKm, elapsedSeconds]);
+
+  const handleLoginSesi = (sesi) => {
+    sessionStorage.setItem("baynet_role_session", JSON.stringify(sesi));
+    localStorage.setItem("baynet_role_session", JSON.stringify(sesi));
+    setAkunSesi(sesi);
+  };
+
+  const handleKeluarPeran = () => {
+    sessionStorage.removeItem("baynet_role_session");
+    localStorage.removeItem("baynet_role_session");
+    setAkunSesi(null);
+  };
+
+  if (!akunSesi) {
+    return <HalamanPilihPeran onLoginBerhasil={handleLoginSesi} />;
+  }
+
+  if (akunSesi.role === "operator") {
+    return (
+      <HalamanOperator
+        akunOperator={akunSesi}
+        onGantiPeran={handleKeluarPeran}
+      />
+    );
+  }
+
+  return (
+    <div
+      translate="no"
+      className="min-h-screen bg-[#071012] flex justify-center text-white font-sans antialiased"
+    >
+      <div className="w-full max-w-md min-h-screen bg-[#0D1B1E] flex flex-col justify-between relative shadow-2xl border-x border-teal-950/60">
+        {/* TOP HEADER */}
+        <header className="px-4 pt-4 pb-3 flex items-center justify-between border-b border-teal-900/40 bg-[#0D1B1E]/95 backdrop-blur-md sticky top-0 z-30">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#15282D] border border-[#5EEAD4]/30 flex items-center justify-center shadow-inner">
+              <Navigation className="w-4 h-4 text-[#5EEAD4]" />
+            </div>
+            <div>
+              <h1 className="text-sm font-bold tracking-wide text-white leading-tight">
+                BAYNET TRACKER
+              </h1>
+              <p className="text-[11px] text-teal-300/70 flex items-center gap-1">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    status === "running" ? "bg-[#5EEAD4] animate-ping" : "bg-emerald-400"
+                  }`}
+                />
+                {gpsStatusText}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <div className="px-2.5 py-1 rounded-full bg-[#15282D] border border-teal-800/60 text-[11px] font-medium text-[#5EEAD4]">
+              {activityMode}
+            </div>
+            <button
+              type="button"
+              onClick={handleKeluarPeran}
+              title="Ganti Peran / Keluar"
+              className="p-1.5 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-300 hover:bg-rose-900/50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </header>
+
+        {/* MAIN CONTENT AREA */}
+        <main className="flex-1 overflow-y-auto pb-24">
+          {activeTab === "tracker" && (
+            <div className="p-4 space-y-4">
+              {/* TOP MAP VIEWPORT */}
+              <div className="relative w-full h-72 rounded-2xl overflow-hidden bg-[#15282D] border border-teal-800/50 shadow-lg">
+                <PetaBaynet
+                  lat={currentPos.lat}
+                  lng={currentPos.lng}
+                  jalur={routePath.map((p) => [p.lat, p.lng])}
+                  onLokasiDitemukan={(latBaru, lngBaru) => {
+                    setIsSimulation(false);
+                    setCurrentPos({ lat: latBaru, lng: lngBaru });
+                    setRoutePath([{ lat: latBaru, lng: lngBaru }]);
+                  }}
+                />
+
+                {/* TOP-LEFT OVERLAY: Mode Simulasi GPS Toggle */}
+                <div className="absolute top-3 left-3 z-[500]">
+                  <button
+                    type="button"
+                    onClick={() => setIsSimulation((prev) => !prev)}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-semibold backdrop-blur-md border transition-all shadow-md ${
+                      isSimulation
+                        ? "bg-[#0D1B1E]/90 text-[#5EEAD4] border-[#5EEAD4]/50"
+                        : "bg-[#15282D]/90 text-teal-200 border-teal-700/50"
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        isSimulation ? "bg-[#5EEAD4]" : "bg-amber-400"
+                      }`}
+                    />
+                    Mode Simulasi GPS: {isSimulation ? "ON" : "OFF"}
+                  </button>
+                </div>
+
+                {/* TOP-RIGHT OVERLAY: Live Coordinates Pill */}
+                <div className="absolute top-3 right-3 z-[500]">
+                  <div className="px-2.5 py-1.5 rounded-full bg-[#0D1B1E]/90 backdrop-blur-md border border-teal-800/70 text-[10px] font-mono text-teal-100 flex items-center gap-1.5 shadow-md">
+                    <MapPin className="w-3 h-3 text-[#5EEAD4]" />
+                    <span>
+                      {currentPos.lat.toFixed(4)}, {currentPos.lng.toFixed(4)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* TELEMETRY HERO CARD */}
+              <div className="rounded-2xl bg-[#15282D] border border-teal-800/50 p-4 shadow-xl space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] uppercase tracking-wider text-teal-300/70 font-semibold">
+                      Jarak Tempuh Sesi
+                    </span>
+                    <div className="flex items-baseline gap-1.5 mt-0.5">
+                      <span className="text-4xl font-extrabold tracking-tight text-white tabular-nums">
+                        {distanceKm.toFixed(2)}
+                      </span>
+                      <span className="text-sm font-bold text-[#5EEAD4]">KM</span>
+                    </div>
+                  </div>
+
+                  {/* 2-Mode Toggle Pill: lari & Motor */}
+                  <div
+                    className={`flex items-center p-1 rounded-xl bg-[#0D1B1E] border border-teal-800/60 ${
+                      status !== "idle" ? "opacity-60 pointer-events-none" : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={status !== "idle"}
+                      onClick={() => setActivityMode("Pelari")}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all ${
+                        activityMode === "Pelari"
+                          ? "bg-[#5EEAD4] text-[#0D1B1E] shadow"
+                          : "text-teal-200/75 hover:text-white"
+                      }`}
+                    >
+                      <Footprints className="w-3.5 h-3.5" />
+                      <span>lari</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={status !== "idle"}
+                      onClick={() => setActivityMode("Pesepeda Motor")}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all ${
+                        activityMode === "Pesepeda Motor"
+                          ? "bg-[#5EEAD4] text-[#0D1B1E] shadow"
+                          : "text-teal-200/75 hover:text-white"
+                      }`}
+                    >
+                      <Bike className="w-3.5 h-3.5" />
+                      <span>Motor</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Telemetry Sub-Metrics Grid */}
+                <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-teal-800/40">
+                  <div className="bg-[#0D1B1E]/70 rounded-xl p-2.5 border border-teal-900/50">
+                    <div className="flex items-center gap-1 text-[10px] text-teal-300/70 font-medium">
+                      <Clock className="w-3 h-3 text-[#5EEAD4]" />
+                      <span>DURASI</span>
+                    </div>
+                    <p className="text-sm font-bold text-white mt-1 tabular-nums">
+                      {formatDuration(elapsedSeconds)}
+                    </p>
+                  </div>
+
+                  <div className="bg-[#0D1B1E]/70 rounded-xl p-2.5 border border-teal-900/50">
+                    <div className="flex items-center gap-1 text-[10px] text-teal-300/70 font-medium">
+                      <Gauge className="w-3 h-3 text-[#5EEAD4]" />
+                      <span>KECEPATAN</span>
+                    </div>
+                    <p className="text-sm font-bold text-white mt-1 tabular-nums">
+                      {currentSpeedKmh.toFixed(1)}{" "}
+                      <span className="text-[10px] font-normal text-teal-300/70">KM/J</span>
+                    </p>
+                  </div>
+
+                  <div className="bg-[#0D1B1E]/70 rounded-xl p-2.5 border border-teal-900/50">
+                    <div className="flex items-center gap-1 text-[10px] text-teal-300/70 font-medium">
+                      <Activity className="w-3 h-3 text-[#5EEAD4]" />
+                      <span>{secondaryMetric.label}</span>
+                    </div>
+                    <p className="text-sm font-bold text-white mt-1 tabular-nums">
+                      {secondaryMetric.value}{" "}
+                      <span className="text-[10px] font-normal text-teal-300/70">
+                        {secondaryMetric.unit}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                {/* PLAY / PAUSE / STOP BUTTON CONTROLS */}
+                <div className="flex items-center gap-3 pt-1">
+                  {status !== "running" ? (
+                    <button
+                      type="button"
+                      onClick={handleStartOrResume}
+                      className="flex-1 py-3 rounded-xl bg-[#5EEAD4] hover:bg-[#4ad8c2] text-[#0D1B1E] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#5EEAD4]/20 transition-all active:scale-[0.99]"
+                    >
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>{status === "paused" ? "Lanjutkan" : "Mulai Pelacakan"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handlePause}
+                      className="flex-1 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#0D1B1E] font-bold text-sm flex items-center justify-center gap-2 shadow-lg transition-all active:scale-[0.99]"
+                    >
+                      <Pause className="w-4 h-4 fill-current" />
+                      <span>Jeda</span>
+                    </button>
+                  )}
+
+                  {status !== "idle" && (
+                    <button
+                      type="button"
+                      onClick={handleStopAndSave}
+                      className="px-4 py-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 font-bold text-sm flex items-center justify-center gap-1.5 transition-all"
+                    >
+                      <Square className="w-4 h-4 fill-current" />
+                      <span>Stop</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "akumulasi" && <HalamanAkumulasi />}
+
+          {activeTab === "akun" && (
+            <div className="p-4">
+              <HalamanAkun
+                riwayatSesi={riwayatPerjalanan}
+                onResetRiwayat={() => {
+                  setRiwayatPerjalanan([]);
+                  localStorage.setItem("baynet_riwayat", JSON.stringify([]));
+                  localStorage.setItem("baynet_reset_aktif", "true");
+                }}
+                onUbahModaDefault={(modaBaru) => setActivityMode(modaBaru)}
+              />
+            </div>
+          )}
+        </main>
+
+        {/* BOTTOM NAVIGATION BAR */}
+        <nav className="fixed bottom-0 left-0 right-0 z-50 border-t border-teal-800/50 bg-[#0D1B1E]/95 backdrop-blur-md">
+          <div className="mx-auto flex max-w-md items-center justify-around py-2.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab("tracker")}
+              className={`flex flex-col items-center gap-1 px-4 py-1 text-xs font-semibold transition-all ${
+                activeTab === "tracker"
+                  ? "text-[#5EEAD4]"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Navigation className="h-5 w-5" />
+              <span>Tracker</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("akumulasi")}
+              className={`flex flex-col items-center gap-1 px-4 py-1 text-xs font-semibold transition-all ${
+                activeTab === "akumulasi"
+                  ? "text-[#5EEAD4]"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <TrendingUp className="h-5 w-5" />
+              <span>Akumulasi</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("akun")}
+              className={`flex flex-col items-center gap-1 px-4 py-1 text-xs font-semibold transition-all ${
+                activeTab === "akun"
+                  ? "text-[#5EEAD4]"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <User className="h-5 w-5" />
+              <span>Akun</span>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </div>
+  );
+}

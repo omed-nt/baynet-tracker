@@ -1,0 +1,21 @@
+{
+  "short_name": "BAYNET Tracker",
+  "name": "BAYNET Tracker • PT. Bayu Multimedia Telekomunikasi",
+  "icons": [
+    {
+      "src": "/logo-baynet.jpg",
+      "type": "image/jpeg",
+      "sizes": "192x192"
+    },
+    {
+      "src": "/logo-baynet.jpg",
+      "type": "image/jpeg",
+      "sizes": "512x512"
+    }
+  ],
+  "start_url": "/",
+  "background_color": "#071012",
+  "theme_color": "#0D1B1E",
+  "display": "standalone",
+  "orientation": "portrait"
+}
