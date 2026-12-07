@@ -25,7 +25,6 @@ const MAP_TILES = {
   terrain:
     import.meta.env.VITE_MAP_TERRAIN_URL ||
     "https://{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}",
-  // Layer garis biru cakupan jalan Google Street View (Gratis tanpa API Key)
   streetViewCoverage:
     "https://{s}.google.com/vt/lyrs=svv&x={x}&y={y}&z={z}",
 };
@@ -44,7 +43,6 @@ const getTileUrl = (jenis, denganLabel) => {
   return MAP_TILES.default;
 };
 
-// Ikon SVG Pegman ala Google Maps
 function PegmanIcon({ className = "w-5 h-5", isDragging = false }) {
   return (
     <svg
@@ -111,12 +109,11 @@ export default function PetaBaynet({
         return parsed;
       }
     } catch {
-      // Abaikan jika localStorage tidak tersedia atau format rusak
+      // Abaikan jika localStorage tidak tersedia
     }
     return null;
   };
 
-  // Ambil preferensi lapisan terakhir dari localStorage agar tidak reset saat pindah tab
   const [jenisPeta, setJenisPeta] = useState(() => {
     try {
       const tersimpan = localStorage.getItem(STORAGE_KEY_JENIS_PETA);
@@ -124,7 +121,7 @@ export default function PetaBaynet({
         return tersimpan;
       }
     } catch {
-      // Abaikan jika localStorage tidak tersedia
+      // Abaikan
     }
     return "default";
   });
@@ -136,13 +133,14 @@ export default function PetaBaynet({
         return tersimpan === "true";
       }
     } catch {
-      // Abaikan jika localStorage tidak tersedia
+      // Abaikan
     }
     return true;
   });
 
   const [menuLapisanBuka, setMenuLapisanBuka] = useState(false);
   const [sedangMencariLokasi, setSedangMencariLokasi] = useState(false);
+  const [pesanErrorGps, setPesanErrorGps] = useState("");
 
   // State Drag & Drop Pegman + Full Overlay Street View
   const [isDraggingPegman, setIsDraggingPegman] = useState(false);
@@ -153,7 +151,6 @@ export default function PetaBaynet({
   const [koordinatTersalin, setKoordinatTersalin] = useState(false);
   const [tipPegman, setTipPegman] = useState(false);
 
-  // Sinkronisasi jika Street View dipicu dari luar
   useEffect(() => {
     if (streetViewTarget && streetViewTarget.lat && streetViewTarget.lng) {
       setSvIframeLoading(true);
@@ -165,7 +162,7 @@ export default function PetaBaynet({
     }
   }, [streetViewTarget]);
 
-  // Inisialisasi Peta Leaflet dengan posisi & zoom terakhir dari localStorage
+  // Inisialisasi Peta Leaflet
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return;
 
@@ -191,7 +188,7 @@ export default function PetaBaynet({
           })
         );
       } catch {
-        // Abaikan jika penyimpanan penuh/diblokir
+        // Abaikan
       }
     };
 
@@ -224,13 +221,13 @@ export default function PetaBaynet({
     };
   }, []);
 
-  // Terapkan & Simpan Lapisan Peta: Default | Satelit | Medan
+  // Terapkan & Simpan Lapisan Peta
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_JENIS_PETA, jenisPeta);
       localStorage.setItem(STORAGE_KEY_TAMPILKAN_LABEL, String(tampilkanLabel));
     } catch {
-      // Abaikan jika penyimpanan penuh/diblokir
+      // Abaikan
     }
 
     const map = mapInstanceRef.current;
@@ -252,13 +249,12 @@ export default function PetaBaynet({
       maxZoom: 20,
     }).addTo(map);
 
-    // Pastikan layer biru Street View tetap berada di atas base tile jika sedang drag
     if (svCoverageLayerRef.current) {
       svCoverageLayerRef.current.bringToFront();
     }
   }, [jenisPeta, tampilkanLabel]);
 
-  // Update posisi single tracker (Mode Teknisi)
+  // Update posisi single tracker
   useEffect(() => {
     if (!mapInstanceRef.current) return;
     if (markerRef.current) markerRef.current.setLatLng([lat, lng]);
@@ -267,7 +263,7 @@ export default function PetaBaynet({
     }
   }, [lat, lng, jalur]);
 
-  // Render Marker Armada Teknisi (Mode Operator)
+  // Render Marker Armada Teknisi
   useEffect(() => {
     const map = mapInstanceRef.current;
     const layerGroup = armadaLayerGroupRef.current;
@@ -309,7 +305,7 @@ export default function PetaBaynet({
     });
   }, [markersArmada]);
 
-  // Terbang ke koordinat hanya saat kartu teknisi baru diklik (tidak menimpa viewport saat pindah tab)
+  // Terbang ke koordinat saat kartu teknisi diklik
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map || !fokusPos || !fokusPos.lat || !fokusPos.lng) return;
@@ -321,7 +317,7 @@ export default function PetaBaynet({
     });
   }, [fokusPos]);
 
-  // Aktifkan/Matikan Highlight Jalan Biru Google Street View saat Pegman di-drag
+  // Highlight Jalan Biru Google Street View saat Pegman di-drag
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
@@ -470,30 +466,66 @@ export default function PetaBaynet({
     setTimeout(() => setKoordinatTersalin(false), 2000);
   };
 
+  // Fungsi Tombol Lokasi Terkini dengan 2-Tahap Fallback & Pesan Error Jelas
   const handleLokasiTerkini = () => {
     if (!navigator.geolocation) {
-      alert("Browser tidak mendukung fitur GPS.");
+      setPesanErrorGps("Browser tidak mendukung fitur GPS.");
       return;
     }
-    setSedangMencariLokasi(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const latBaru = pos.coords.latitude;
-        const lngBaru = pos.coords.longitude;
 
-        setSedangMencariLokasi(false);
-        if (mapInstanceRef.current) {
-          if (markerRef.current) markerRef.current.setLatLng([latBaru, lngBaru]);
-          mapInstanceRef.current.flyTo([latBaru, lngBaru], 18);
+    setPesanErrorGps("");
+    setSedangMencariLokasi(true);
+
+    const terapkanLokasi = (pos) => {
+      const latBaru = pos.coords.latitude;
+      const lngBaru = pos.coords.longitude;
+
+      setSedangMencariLokasi(false);
+      setPesanErrorGps("");
+
+      if (mapInstanceRef.current) {
+        if (markerRef.current) markerRef.current.setLatLng([latBaru, lngBaru]);
+        mapInstanceRef.current.flyTo([latBaru, lngBaru], 18);
+      }
+      if (onLokasiDitemukan) {
+        onLokasiDitemukan(latBaru, lngBaru);
+      }
+    };
+
+    const tanganiError = (err) => {
+      setSedangMencariLokasi(false);
+      if (err?.code === 1) {
+        setPesanErrorGps(
+          "Izin Lokasi ditolak! Aktifkan Izin Lokasi & Lokasi Tepat untuk Chrome di Setelan HP Xiaomi."
+        );
+      } else if (err?.code === 2) {
+        setPesanErrorGps(
+          "Sinyal GPS tidak tersedia. Pastikan ikon Lokasi di panel atas HP sudah aktif."
+        );
+      } else {
+        setPesanErrorGps(
+          "Waktu pencarian GPS habis. Coba pindah ke area terbuka atau aktifkan Akurasi Lokasi Google."
+        );
+      }
+      setTimeout(() => setPesanErrorGps(""), 6500);
+    };
+
+    // Tahap 1: Coba satelit presisi tinggi
+    navigator.geolocation.getCurrentPosition(
+      terapkanLokasi,
+      (err) => {
+        if (err?.code === 1) {
+          tanganiError(err);
+          return;
         }
-        if (onLokasiDitemukan) {
-          onLokasiDitemukan(latBaru, lngBaru);
-        }
+        // Tahap 2: Fallback Wi-Fi/BTS jika satelit indoor belum terkunci
+        navigator.geolocation.getCurrentPosition(terapkanLokasi, tanganiError, {
+          enableHighAccuracy: false,
+          maximumAge: 10000,
+          timeout: 8000,
+        });
       },
-      () => {
-        setSedangMencariLokasi(false);
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 7000 }
     );
   };
 
@@ -515,6 +547,17 @@ export default function PetaBaynet({
       {/* VIEWPORT PETA LEAFLET */}
       <div ref={mapContainerRef} className="h-full w-full z-0" />
       {children}
+
+      {/* BANNER PERINGATAN JIKA IZIN GPS DITOLAK / MATI DI HP */}
+      {pesanErrorGps && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-12 left-3 right-3 z-[650] flex items-start gap-2 rounded-xl border border-rose-500/70 bg-[#1B0D10]/95 px-3 py-2 text-[11px] font-semibold text-rose-200 shadow-xl backdrop-blur-md"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <span className="leading-snug">{pesanErrorGps}</span>
+        </div>
+      )}
 
       {/* INDIKATOR TARGET SAAT DRAG PEGMAN */}
       {isDraggingPegman && dragPointerPos && (
