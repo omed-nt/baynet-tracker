@@ -4,7 +4,7 @@ import HalamanOperator from "./HalamanOperator";
 import HalamanAkun from "./HalamanAkun";
 import HalamanAkumulasi from "./HalamanAkumulasi";
 import PetaBaynet from "./PetaBaynet";
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   Play,
   Pause,
@@ -20,6 +20,7 @@ import {
   Activity,
   LogOut,
   Fuel,
+  Bell,
 } from "lucide-react";
 
 const DEFAULT_CENTER = { lat: -6.497291, lng: 107.501406 };
@@ -34,13 +35,24 @@ const SIMULATED_WAYPOINTS = [
 ];
 
 // Parameter Kalibrasi Presisi GPS Real-Time
-const MAX_ACCURACY_TRACKING_METERS = 30; // Filter presisi saat merekam rute perjalanan
-const MAX_ACCURACY_IDLE_METERS = 80; // Izinkan titik Wi-Fi/GNSS (±50-65m) saat standby/indoors
-const STATIC_DEADZONE_METERS = 4.5; // Anti-drift saat diam
-const MOVING_DEADZONE_METERS = 2.5; // Ambang presisi saat bergerak
-
-// Rasio Konsumsi BBM Mode Motor: 1 Liter per 20 KM
+const MAX_ACCURACY_TRACKING_METERS = 30;
+const MAX_ACCURACY_IDLE_METERS = 80;
+const STATIC_DEADZONE_METERS = 4.5;
+const MOVING_DEADZONE_METERS = 2.5;
 const KONSUMSI_BBM_KM_PER_LITER = 20;
+const ACTIVE_SESSION_STORAGE_KEY = "baynet_active_tracking_session";
+
+function bacaSesiAktifTersimpan() {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || (data.status !== "running" && data.status !== "paused")) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
 
 function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -64,6 +76,8 @@ function formatDuration(totalSeconds) {
 }
 
 export default function App() {
+  const sesiPulihan = useMemo(() => bacaSesiAktifTersimpan(), []);
+
   const [akunSesi, setAkunSesi] = useState(() => {
     try {
       const saved =
@@ -85,30 +99,60 @@ export default function App() {
     }
   });
 
-  const [activityMode, setActivityMode] = useState("Pelari");
-  const [status, setStatus] = useState("idle");
-  const [isSimulation, setIsSimulation] = useState(true);
+  const [activityMode, setActivityMode] = useState(
+    sesiPulihan?.activityMode || "Pelari"
+  );
+  const [status, setStatus] = useState(sesiPulihan?.status || "idle");
+  const [isSimulation, setIsSimulation] = useState(
+    typeof sesiPulihan?.isSimulation === "boolean" ? sesiPulihan.isSimulation : true
+  );
 
-  const [distanceKm, setDistanceKm] = useState(0);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [distanceKm, setDistanceKm] = useState(Number(sesiPulihan?.distanceKm || 0));
+  const [elapsedSeconds, setElapsedSeconds] = useState(() => {
+    if (!sesiPulihan) return 0;
+    const baseMs = Number(sesiPulihan.accumulatedMs || 0);
+    const extraMs =
+      sesiPulihan.status === "running" && sesiPulihan.lastResumeAt
+        ? Math.max(0, Date.now() - sesiPulihan.lastResumeAt)
+        : 0;
+    return Math.floor((baseMs + extraMs) / 1000);
+  });
   const [currentSpeedKmh, setCurrentSpeedKmh] = useState(0);
 
-  const [currentPos, setCurrentPos] = useState(DEFAULT_CENTER);
-  const [routePath, setRoutePath] = useState([DEFAULT_CENTER]);
+  const [currentPos, setCurrentPos] = useState(
+    sesiPulihan?.currentPos || DEFAULT_CENTER
+  );
+  const [routePath, setRoutePath] = useState(
+    Array.isArray(sesiPulihan?.routePath) && sesiPulihan.routePath.length > 0
+      ? sesiPulihan.routePath
+      : [DEFAULT_CENTER]
+  );
   const [gpsStatusText, setGpsStatusText] = useState("Simulasi GPS Aktif");
   const [gpsAccuracy, setGpsAccuracy] = useState(null);
+  const [notifAktif, setNotifAktif] = useState(false);
 
   const simIndexRef = useRef(0);
   const simProgressRef = useRef(0);
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
 
+  // Ref untuk durasi akurat berbasis timestamp meskipun browser sempat di-minimize
+  const accumulatedMsRef = useRef(Number(sesiPulihan?.accumulatedMs || 0));
+  const lastResumeAtRef = useRef(
+    sesiPulihan?.status === "running" ? sesiPulihan.lastResumeAt || Date.now() : null
+  );
+
   const statusRef = useRef(status);
   const activityModeRef = useRef(activityMode);
   const distanceKmRef = useRef(distanceKm);
   const speedKmhRef = useRef(currentSpeedKmh);
-  const lastFilteredPosRef = useRef(null);
-  const hasRealGpsLockRef = useRef(false);
+  const isSimulationRef = useRef(isSimulation);
+  const lastFilteredPosRef = useRef(
+    sesiPulihan?.currentPos
+      ? { ...sesiPulihan.currentPos, timestamp: Date.now() }
+      : null
+  );
+  const hasRealGpsLockRef = useRef(Boolean(sesiPulihan && !sesiPulihan.isSimulation));
   const lastMovementTimeRef = useRef(0);
   const lastSupabaseSyncRef = useRef(0);
 
@@ -128,7 +172,120 @@ export default function App() {
     speedKmhRef.current = currentSpeedKmh;
   }, [currentSpeedKmh]);
 
-  // Screen Wake Lock saat pelacakan berjalan
+  useEffect(() => {
+    isSimulationRef.current = isSimulation;
+  }, [isSimulation]);
+
+  // Registrasi Service Worker untuk Notifikasi Pelacakan
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {
+        // Abaikan jika browser membatasi SW
+      });
+    }
+  }, []);
+
+  // Fungsi menampilkan notifikasi "Sedang di-Track" di bilah status HP
+  const tampilkanNotifikasiTracking = useCallback(
+    async (statusTarget, jarakKmTarget, modeTarget) => {
+      if (!("Notification" in window)) return;
+
+      let izin = Notification.permission;
+      if (izin === "default") {
+        try {
+          izin = await Notification.requestPermission();
+        } catch {
+          return;
+        }
+      }
+
+      if (izin !== "granted") {
+        setNotifAktif(false);
+        return;
+      }
+
+      const judul =
+        statusTarget === "paused"
+          ? "BAYNET TRACKER • Pelacakan Dijeda"
+          : "BAYNET TRACKER • Sedang Melacak Lokasi";
+      const isi = `Mode ${modeTarget} • Jarak tempuh: ${Number(jarakKmTarget).toFixed(
+        2
+      )} KM. Ketuk untuk kembali ke aplikasi.`;
+
+      const opsi = {
+        body: isi,
+        icon: "/logo-baynet.jpg",
+        badge: "/logo-baynet.jpg",
+        tag: "baynet-live-tracking",
+        renotify: false,
+        requireInteraction: true,
+        silent: true,
+      };
+
+      try {
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.ready;
+          await reg.showNotification(judul, opsi);
+        } else {
+          new Notification(judul, opsi);
+        }
+        setNotifAktif(true);
+      } catch {
+        setNotifAktif(false);
+      }
+    },
+    []
+  );
+
+  // Fungsi menghapus notifikasi saat pelacakan dihentikan (Stop)
+  const tutupNotifikasiTracking = useCallback(async () => {
+    setNotifAktif(false);
+    try {
+      if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        const list = await reg.getNotifications({ tag: "baynet-live-tracking" });
+        list.forEach((n) => n.close());
+      }
+    } catch {
+      // Abaikan
+    }
+  }, []);
+
+  // Simpan sesi aktif ke localStorage agar tidak hilang saat keluar/kembali ke Chrome
+  useEffect(() => {
+    if (status === "idle") {
+      localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+      return;
+    }
+
+    try {
+      localStorage.setItem(
+        ACTIVE_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          status,
+          activityMode,
+          isSimulation,
+          distanceKm,
+          accumulatedMs: accumulatedMsRef.current,
+          lastResumeAt: lastResumeAtRef.current,
+          currentPos,
+          routePath: routePath.slice(-300),
+        })
+      );
+    } catch {
+      // Abaikan jika storage penuh
+    }
+  }, [status, activityMode, isSimulation, distanceKm, currentPos, routePath]);
+
+  // Pulihkan notifikasi jika halaman dimuat ulang saat sesi masih berjalan
+  useEffect(() => {
+    if (status === "running" || status === "paused") {
+      tampilkanNotifikasiTracking(status, distanceKm, activityMode);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Screen Wake Lock & Re-Sync GPS otomatis saat user kembali membuka Chrome
   useEffect(() => {
     let aktif = true;
 
@@ -159,8 +316,61 @@ export default function App() {
     }
 
     const handleVisibility = () => {
-      if (aktif && document.visibilityState === "visible" && statusRef.current === "running") {
-        mintaWakeLock();
+      if (!aktif) return;
+
+      if (document.visibilityState === "visible") {
+        if (statusRef.current === "running") {
+          mintaWakeLock();
+
+          // Segera hitung ulang durasi akurat dari timestamp saat kembali ke Chrome
+          if (lastResumeAtRef.current) {
+            const totalMs =
+              accumulatedMsRef.current + (Date.now() - lastResumeAtRef.current);
+            setElapsedSeconds(Math.floor(totalMs / 1000));
+          }
+
+          // Paksa ambil koordinat terbaru segera setelah kembali ke aplikasi
+          if (!isSimulationRef.current && "geolocation" in navigator) {
+            navigator.geolocation.getCurrentPosition(
+              (pos) => {
+                const { latitude, longitude, accuracy } = pos.coords;
+                const accMeter =
+                  typeof accuracy === "number" ? Math.round(accuracy) : null;
+                if (accMeter !== null && accMeter <= MAX_ACCURACY_TRACKING_METERS) {
+                  const titikSegar = {
+                    lat: Number(latitude.toFixed(6)),
+                    lng: Number(longitude.toFixed(6)),
+                  };
+                  if (lastFilteredPosRef.current) {
+                    const deltaKm = calculateDistanceKm(
+                      lastFilteredPosRef.current.lat,
+                      lastFilteredPosRef.current.lng,
+                      titikSegar.lat,
+                      titikSegar.lng
+                    );
+                    if (deltaKm * 1000 >= MOVING_DEADZONE_METERS && deltaKm < 5) {
+                      setDistanceKm((d) => d + deltaKm);
+                      setRoutePath((prev) => [...prev, titikSegar]);
+                    }
+                  }
+                  lastFilteredPosRef.current = {
+                    ...titikSegar,
+                    timestamp: Date.now(),
+                  };
+                  setCurrentPos(titikSegar);
+                }
+              },
+              () => {},
+              { enableHighAccuracy: true, maximumAge: 0, timeout: 6000 }
+            );
+          }
+
+          tampilkanNotifikasiTracking(
+            "running",
+            distanceKmRef.current,
+            activityModeRef.current
+          );
+        }
       }
     };
 
@@ -170,7 +380,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", handleVisibility);
       lepasWakeLock();
     };
-  }, [status]);
+  }, [status, tampilkanNotifikasiTracking]);
 
   // Sinkronisasi posisi GPS Teknisi ke Supabase tiap 3 detik
   useEffect(() => {
@@ -233,7 +443,7 @@ export default function App() {
           setGpsAccuracy(accMeter);
         }
 
-        // 1. Kunci titik awal jika akurasi <= 80m (mendukung Wi-Fi/GNSS dalam ruangan)
+        // 1. Kunci titik awal jika akurasi <= 80m
         if (!hasRealGpsLockRef.current) {
           if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
             setGpsStatusText(`Menunggu Sinyal (±${accMeter}m)...`);
@@ -248,7 +458,9 @@ export default function App() {
           lastFilteredPosRef.current = { ...initialCoord, timestamp: now };
           lastMovementTimeRef.current = now;
           setCurrentPos(initialCoord);
-          setRoutePath([initialCoord]);
+          if (statusRef.current === "idle") {
+            setRoutePath([initialCoord]);
+          }
           setGpsStatusText(
             accMeter !== null
               ? accMeter <= MAX_ACCURACY_TRACKING_METERS
@@ -259,7 +471,7 @@ export default function App() {
           return;
         }
 
-        // 2. Saat IDLE (standby), izinkan pembaruan titik sampai ±80m agar peta tidak membeku di titik lama
+        // 2. Saat IDLE, izinkan pembaruan titik sampai ±80m
         if (statusRef.current !== "running") {
           if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
             setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
@@ -272,7 +484,9 @@ export default function App() {
           };
           lastFilteredPosRef.current = { ...nextIdleCoord, timestamp: now };
           setCurrentPos(nextIdleCoord);
-          setRoutePath([nextIdleCoord]);
+          if (statusRef.current === "idle") {
+            setRoutePath([nextIdleCoord]);
+          }
           setGpsStatusText(
             accMeter !== null
               ? accMeter <= MAX_ACCURACY_TRACKING_METERS
@@ -283,7 +497,7 @@ export default function App() {
           return;
         }
 
-        // 3. Saat RUNNING (merekam perjalanan), tolak sinyal buram > 30m agar jarak tidak melompat
+        // 3. Saat RUNNING, tolak sinyal buram > 30m
         if (accMeter !== null && accMeter > MAX_ACCURACY_TRACKING_METERS) {
           setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
           return;
@@ -293,8 +507,12 @@ export default function App() {
           accMeter !== null ? `GPS Terkunci (±${accMeter}m)` : "GPS Real-Time Terkunci"
         );
 
-        // 4. Exponential Moving Average (EMA) untuk meredam jitter satelit
-        const prevFiltered = lastFilteredPosRef.current;
+        // 4. EMA Smoothing
+        const prevFiltered = lastFilteredPosRef.current || {
+          lat: latitude,
+          lng: longitude,
+          timestamp: now,
+        };
         const alpha =
           accMeter !== null && accMeter <= 8
             ? 0.7
@@ -370,15 +588,31 @@ export default function App() {
     };
   }, [isSimulation]);
 
-  // Timer & GPS Simulation Loop
+  // Timer Akurat Berbasis Timestamp & GPS Simulation Loop
   useEffect(() => {
     if (status !== "running") {
       if (status === "idle") setCurrentSpeedKmh(0);
       return;
     }
 
+    if (!lastResumeAtRef.current) {
+      lastResumeAtRef.current = Date.now();
+    }
+
     const interval = setInterval(() => {
-      setElapsedSeconds((sec) => sec + 1);
+      const totalMs =
+        accumulatedMsRef.current + (Date.now() - lastResumeAtRef.current);
+      const detikAktual = Math.floor(totalMs / 1000);
+      setElapsedSeconds(detikAktual);
+
+      // Perbarui angka jarak di notifikasi setiap 10 detik
+      if (detikAktual > 0 && detikAktual % 10 === 0) {
+        tampilkanNotifikasiTracking(
+          "running",
+          distanceKmRef.current,
+          activityModeRef.current
+        );
+      }
 
       if (isSimulation) {
         const isRunner = activityMode === "Pelari";
@@ -396,7 +630,10 @@ export default function App() {
         const nextIdx = (currentIdx + 1) % SIMULATED_WAYPOINTS.length;
         const p1 = SIMULATED_WAYPOINTS[currentIdx];
         const p2 = SIMULATED_WAYPOINTS[nextIdx];
-        const segmentKm = Math.max(calculateDistanceKm(p1.lat, p1.lng, p2.lat, p2.lng), 0.02);
+        const segmentKm = Math.max(
+          calculateDistanceKm(p1.lat, p1.lng, p2.lat, p2.lng),
+          0.02
+        );
 
         simProgressRef.current += stepKm / segmentKm;
         if (simProgressRef.current >= 1) {
@@ -416,12 +653,14 @@ export default function App() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [status, isSimulation, activityMode]);
+  }, [status, isSimulation, activityMode, tampilkanNotifikasiTracking]);
 
   const handleStartOrResume = () => {
     if (status === "idle") {
       setDistanceKm(0);
       setElapsedSeconds(0);
+      accumulatedMsRef.current = 0;
+      lastResumeAtRef.current = Date.now();
       simIndexRef.current = 0;
       simProgressRef.current = 0;
 
@@ -437,23 +676,45 @@ export default function App() {
       } else {
         setRoutePath([]);
       }
+      tampilkanNotifikasiTracking("running", 0, activityMode);
+    } else if (status === "paused") {
+      lastResumeAtRef.current = Date.now();
+      tampilkanNotifikasiTracking("running", distanceKm, activityMode);
     }
     setStatus("running");
   };
 
   const handlePause = () => {
+    if (lastResumeAtRef.current) {
+      accumulatedMsRef.current += Date.now() - lastResumeAtRef.current;
+      lastResumeAtRef.current = null;
+    }
     setStatus("paused");
     setCurrentSpeedKmh(0);
+    tampilkanNotifikasiTracking("paused", distanceKm, activityMode);
   };
 
   const handleStopAndSave = async () => {
+    const finalTotalMs =
+      accumulatedMsRef.current +
+      (status === "running" && lastResumeAtRef.current
+        ? Date.now() - lastResumeAtRef.current
+        : 0);
+    const finalElapsedSeconds = Math.max(
+      elapsedSeconds,
+      Math.floor(finalTotalMs / 1000)
+    );
+
     if (distanceKm > 0) {
-      const jam = String(Math.floor(elapsedSeconds / 3600)).padStart(2, "0");
-      const menit = String(Math.floor((elapsedSeconds % 3600) / 60)).padStart(2, "0");
-      const detik = String(elapsedSeconds % 60).padStart(2, "0");
+      const jam = String(Math.floor(finalElapsedSeconds / 3600)).padStart(2, "0");
+      const menit = String(Math.floor((finalElapsedSeconds % 3600) / 60)).padStart(
+        2,
+        "0"
+      );
+      const detik = String(finalElapsedSeconds % 60).padStart(2, "0");
       const rataRataKmh =
-        elapsedSeconds > 0
-          ? ((distanceKm / elapsedSeconds) * 3600).toFixed(1)
+        finalElapsedSeconds > 0
+          ? ((distanceKm / finalElapsedSeconds) * 3600).toFixed(1)
           : "0.0";
       const bbmLiter =
         activityMode === "Pesepeda Motor"
@@ -475,7 +736,7 @@ export default function App() {
         kecepatan: `${rataRataKmh} KM/J`,
         jarak: Number(distanceKm.toFixed(2)),
         jarakKm: Number(distanceKm.toFixed(2)),
-        detikDurasi: elapsedSeconds,
+        detikDurasi: finalElapsedSeconds,
         estimasiBbmLiter: bbmLiter,
       };
 
@@ -501,6 +762,11 @@ export default function App() {
       }
     }
 
+    accumulatedMsRef.current = 0;
+    lastResumeAtRef.current = null;
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    await tutupNotifikasiTracking();
+
     setStatus("idle");
     setDistanceKm(0);
     setElapsedSeconds(0);
@@ -510,7 +776,8 @@ export default function App() {
 
   const secondaryMetric = useMemo(() => {
     if (activityMode === "Pelari") {
-      if (currentSpeedKmh <= 0.5) return { label: "PACE LARI", value: "--:--", unit: "MIN/KM" };
+      if (currentSpeedKmh <= 0.5)
+        return { label: "PACE LARI", value: "--:--", unit: "MIN/KM" };
       const paceMin = 60 / currentSpeedKmh;
       const mins = Math.floor(paceMin);
       const secs = Math.round((paceMin - mins) * 60);
@@ -521,7 +788,9 @@ export default function App() {
       };
     } else {
       const avg =
-        elapsedSeconds > 0 ? (distanceKm / (elapsedSeconds / 3600)).toFixed(1) : "0.0";
+        elapsedSeconds > 0
+          ? (distanceKm / (elapsedSeconds / 3600)).toFixed(1)
+          : "0.0";
       return {
         label: "RATA-RATA",
         value: avg,
@@ -530,7 +799,6 @@ export default function App() {
     }
   }, [activityMode, currentSpeedKmh, distanceKm, elapsedSeconds]);
 
-  // Hitung estimasi liter bensin (1 liter per 20 km untuk Motor)
   const estimasiBbmLiter = useMemo(() => {
     if (activityMode !== "Pesepeda Motor") return 0;
     return distanceKm / KONSUMSI_BBM_KM_PER_LITER;
@@ -542,7 +810,9 @@ export default function App() {
     setAkunSesi(sesi);
   };
 
-  const handleKeluarPeran = () => {
+  const handleKeluarPeran = async () => {
+    await tutupNotifikasiTracking();
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
     sessionStorage.removeItem("baynet_role_session");
     localStorage.removeItem("baynet_role_session");
     setAkunSesi(null);
@@ -613,6 +883,31 @@ export default function App() {
         <main className="flex-1 overflow-y-auto pb-24">
           {activeTab === "tracker" && (
             <div className="p-4 space-y-4">
+              {/* Banner Indikator Notifikasi Pelacakan Aktif */}
+              {status !== "idle" && (
+                <div className="flex items-center justify-between rounded-xl border border-[#5EEAD4]/40 bg-[#15282D] px-3.5 py-2 text-xs">
+                  <div className="flex items-center gap-2 text-[#5EEAD4] font-semibold">
+                    <Bell className="w-3.5 h-3.5 animate-bounce" />
+                    <span>
+                      {notifAktif
+                        ? "Notifikasi pelacakan aktif di bilah status"
+                        : "Pelacakan aktif (sesi tersimpan otomatis)"}
+                    </span>
+                  </div>
+                  {!notifAktif && "Notification" in window && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        tampilkanNotifikasiTracking(status, distanceKm, activityMode)
+                      }
+                      className="rounded-lg bg-[#5EEAD4]/20 px-2 py-0.5 text-[11px] font-bold text-[#5EEAD4] hover:bg-[#5EEAD4]/30"
+                    >
+                      Aktifkan Notif
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* TOP MAP VIEWPORT */}
               <div className="relative w-full h-72 rounded-2xl overflow-hidden bg-[#15282D] border border-teal-800/50 shadow-lg">
                 <PetaBaynet
@@ -642,7 +937,7 @@ export default function App() {
                           : `Lokasi Wi-Fi/GPS (±${accMeter}m)`
                       );
                     }
-                    if (statusRef.current !== "running") {
+                    if (statusRef.current === "idle") {
                       setRoutePath([titikBaru]);
                     }
                   }}
@@ -749,7 +1044,9 @@ export default function App() {
                     </div>
                     <p className="text-sm font-bold text-white mt-1 tabular-nums">
                       {currentSpeedKmh.toFixed(1)}{" "}
-                      <span className="text-[10px] font-normal text-teal-300/70">KM/J</span>
+                      <span className="text-[10px] font-normal text-teal-300/70">
+                        KM/J
+                      </span>
                     </p>
                   </div>
 
@@ -803,7 +1100,9 @@ export default function App() {
                       className="flex-1 py-3 rounded-xl bg-[#5EEAD4] hover:bg-[#4ad8c2] text-[#0D1B1E] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#5EEAD4]/20 transition-all active:scale-[0.99]"
                     >
                       <Play className="w-4 h-4 fill-current" />
-                      <span>{status === "paused" ? "Lanjutkan" : "Mulai Pelacakan"}</span>
+                      <span>
+                        {status === "paused" ? "Lanjutkan" : "Mulai Pelacakan"}
+                      </span>
                     </button>
                   ) : (
                     <button
