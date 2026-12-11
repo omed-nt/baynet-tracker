@@ -1,0 +1,8 @@
+{
+  "appId": "com.baynet.tracker",
+  "appName": "Baynet Tracker",
+  "webDir": "dist",
+  "android": {
+    "useLegacyBridge": true
+  }
+}

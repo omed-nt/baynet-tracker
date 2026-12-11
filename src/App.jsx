@@ -4,6 +4,7 @@ import HalamanOperator from "./HalamanOperator";
 import HalamanAkun from "./HalamanAkun";
 import HalamanAkumulasi from "./HalamanAkumulasi";
 import PetaBaynet from "./PetaBaynet";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   Play,
@@ -22,6 +23,9 @@ import {
   Fuel,
   Bell,
 } from "lucide-react";
+
+const BackgroundGeolocation = registerPlugin("BackgroundGeolocation");
+const TrackingKeepAlive = registerPlugin("TrackingKeepAlive");
 
 const DEFAULT_CENTER = { lat: -6.497291, lng: 107.501406 };
 
@@ -76,6 +80,7 @@ function formatDuration(totalSeconds) {
 }
 
 export default function App() {
+  const isNativePlatform = useMemo(() => Capacitor.isNativePlatform(), []);
   const sesiPulihan = useMemo(() => bacaSesiAktifTersimpan(), []);
 
   const [akunSesi, setAkunSesi] = useState(() => {
@@ -134,9 +139,9 @@ export default function App() {
   const simIndexRef = useRef(0);
   const simProgressRef = useRef(0);
   const watchIdRef = useRef(null);
+  const nativeWatcherIdRef = useRef(null);
   const wakeLockRef = useRef(null);
 
-  // Ref untuk durasi akurat berbasis timestamp meskipun browser sempat di-minimize
   const accumulatedMsRef = useRef(Number(sesiPulihan?.accumulatedMs || 0));
   const lastResumeAtRef = useRef(
     sesiPulihan?.status === "running" ? sesiPulihan.lastResumeAt || Date.now() : null
@@ -176,18 +181,21 @@ export default function App() {
     isSimulationRef.current = isSimulation;
   }, [isSimulation]);
 
-  // Registrasi Service Worker untuk Notifikasi Pelacakan
+  // Registrasi Service Worker untuk versi browser web
   useEffect(() => {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {
-        // Abaikan jika browser membatasi SW
-      });
+    if (!isNativePlatform && "serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
-  }, []);
+  }, [isNativePlatform]);
 
-  // Fungsi menampilkan notifikasi "Sedang di-Track" di bilah status HP
+  // Notifikasi status pelacakan (di APK Android ditangani langsung oleh Foreground Service)
   const tampilkanNotifikasiTracking = useCallback(
     async (statusTarget, jarakKmTarget, modeTarget) => {
+      if (isNativePlatform) {
+        setNotifAktif(statusTarget === "running");
+        return;
+      }
+
       if (!("Notification" in window)) return;
 
       let izin = Notification.permission;
@@ -234,24 +242,22 @@ export default function App() {
         setNotifAktif(false);
       }
     },
-    []
+    [isNativePlatform]
   );
 
-  // Fungsi menghapus notifikasi saat pelacakan dihentikan (Stop)
   const tutupNotifikasiTracking = useCallback(async () => {
     setNotifAktif(false);
+    if (isNativePlatform) return;
     try {
       if ("serviceWorker" in navigator) {
         const reg = await navigator.serviceWorker.ready;
         const list = await reg.getNotifications({ tag: "baynet-live-tracking" });
         list.forEach((n) => n.close());
       }
-    } catch {
-      // Abaikan
-    }
-  }, []);
+    } catch {}
+  }, [isNativePlatform]);
 
-  // Simpan sesi aktif ke localStorage agar tidak hilang saat keluar/kembali ke Chrome
+  // Simpan sesi aktif ke localStorage
   useEffect(() => {
     if (status === "idle") {
       localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -272,12 +278,9 @@ export default function App() {
           routePath: routePath.slice(-300),
         })
       );
-    } catch {
-      // Abaikan jika storage penuh
-    }
+    } catch {}
   }, [status, activityMode, isSimulation, distanceKm, currentPos, routePath]);
 
-  // Pulihkan notifikasi jika halaman dimuat ulang saat sesi masih berjalan
   useEffect(() => {
     if (status === "running" || status === "paused") {
       tampilkanNotifikasiTracking(status, distanceKm, activityMode);
@@ -285,7 +288,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Screen Wake Lock & Re-Sync GPS otomatis saat user kembali membuka Chrome
+  // Screen Wake Lock & Sinkronisasi durasi saat kembali membuka aplikasi
   useEffect(() => {
     let aktif = true;
 
@@ -293,18 +296,14 @@ export default function App() {
       if (status !== "running" || !("wakeLock" in navigator)) return;
       try {
         wakeLockRef.current = await navigator.wakeLock.request("screen");
-      } catch {
-        // Abaikan
-      }
+      } catch {}
     };
 
     const lepasWakeLock = async () => {
       if (wakeLockRef.current) {
         try {
           await wakeLockRef.current.release();
-        } catch {
-          // Abaikan
-        }
+        } catch {}
         wakeLockRef.current = null;
       }
     };
@@ -317,59 +316,12 @@ export default function App() {
 
     const handleVisibility = () => {
       if (!aktif) return;
-
-      if (document.visibilityState === "visible") {
-        if (statusRef.current === "running") {
-          mintaWakeLock();
-
-          // Segera hitung ulang durasi akurat dari timestamp saat kembali ke Chrome
-          if (lastResumeAtRef.current) {
-            const totalMs =
-              accumulatedMsRef.current + (Date.now() - lastResumeAtRef.current);
-            setElapsedSeconds(Math.floor(totalMs / 1000));
-          }
-
-          // Paksa ambil koordinat terbaru segera setelah kembali ke aplikasi
-          if (!isSimulationRef.current && "geolocation" in navigator) {
-            navigator.geolocation.getCurrentPosition(
-              (pos) => {
-                const { latitude, longitude, accuracy } = pos.coords;
-                const accMeter =
-                  typeof accuracy === "number" ? Math.round(accuracy) : null;
-                if (accMeter !== null && accMeter <= MAX_ACCURACY_TRACKING_METERS) {
-                  const titikSegar = {
-                    lat: Number(latitude.toFixed(6)),
-                    lng: Number(longitude.toFixed(6)),
-                  };
-                  if (lastFilteredPosRef.current) {
-                    const deltaKm = calculateDistanceKm(
-                      lastFilteredPosRef.current.lat,
-                      lastFilteredPosRef.current.lng,
-                      titikSegar.lat,
-                      titikSegar.lng
-                    );
-                    if (deltaKm * 1000 >= MOVING_DEADZONE_METERS && deltaKm < 5) {
-                      setDistanceKm((d) => d + deltaKm);
-                      setRoutePath((prev) => [...prev, titikSegar]);
-                    }
-                  }
-                  lastFilteredPosRef.current = {
-                    ...titikSegar,
-                    timestamp: Date.now(),
-                  };
-                  setCurrentPos(titikSegar);
-                }
-              },
-              () => {},
-              { enableHighAccuracy: true, maximumAge: 0, timeout: 6000 }
-            );
-          }
-
-          tampilkanNotifikasiTracking(
-            "running",
-            distanceKmRef.current,
-            activityModeRef.current
-          );
+      if (document.visibilityState === "visible" && statusRef.current === "running") {
+        mintaWakeLock();
+        if (lastResumeAtRef.current) {
+          const totalMs =
+            accumulatedMsRef.current + (Date.now() - lastResumeAtRef.current);
+          setElapsedSeconds(Math.floor(totalMs / 1000));
         }
       }
     };
@@ -380,7 +332,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", handleVisibility);
       lepasWakeLock();
     };
-  }, [status, tampilkanNotifikasiTracking]);
+  }, [status]);
 
   // Sinkronisasi posisi GPS Teknisi ke Supabase tiap 3 detik
   useEffect(() => {
@@ -413,7 +365,234 @@ export default function App() {
     }
   }, [akunSesi, currentPos, status, activityMode]);
 
-  // Real Browser GPS Tracking dengan Penyesuaian Indoor/Outdoor
+  // Fungsi pemroses titik GPS (dipakai bersama oleh Native Background GPS & Browser GPS)
+  const prosesKoordinatMasuk = useCallback(
+    (latitude, longitude, accuracy, speed, timestamp, sumberLabel = "GPS") => {
+      const now = timestamp || Date.now();
+      const accMeter = typeof accuracy === "number" ? Math.round(accuracy) : null;
+
+      if (accMeter !== null) {
+        setGpsAccuracy(accMeter);
+      }
+
+      if (!hasRealGpsLockRef.current) {
+        if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
+          setGpsStatusText(`Menunggu Sinyal (±${accMeter}m)...`);
+          return;
+        }
+
+        const initialCoord = {
+          lat: Number(latitude.toFixed(6)),
+          lng: Number(longitude.toFixed(6)),
+        };
+        hasRealGpsLockRef.current = true;
+        lastFilteredPosRef.current = { ...initialCoord, timestamp: now };
+        lastMovementTimeRef.current = now;
+        setCurrentPos(initialCoord);
+        if (statusRef.current === "idle") {
+          setRoutePath([initialCoord]);
+        }
+        setGpsStatusText(
+          accMeter !== null
+            ? accMeter <= MAX_ACCURACY_TRACKING_METERS
+              ? `${sumberLabel} Terkunci (±${accMeter}m)`
+              : `Lokasi Wi-Fi/GPS (±${accMeter}m)`
+            : `${sumberLabel} Real-Time Terkunci`
+        );
+        return;
+      }
+
+      if (statusRef.current !== "running") {
+        if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
+          setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
+          return;
+        }
+
+        const nextIdleCoord = {
+          lat: Number(latitude.toFixed(6)),
+          lng: Number(longitude.toFixed(6)),
+        };
+        lastFilteredPosRef.current = { ...nextIdleCoord, timestamp: now };
+        setCurrentPos(nextIdleCoord);
+        if (statusRef.current === "idle") {
+          setRoutePath([nextIdleCoord]);
+        }
+        setGpsStatusText(
+          accMeter !== null
+            ? accMeter <= MAX_ACCURACY_TRACKING_METERS
+              ? `${sumberLabel} Terkunci (±${accMeter}m)`
+              : `Lokasi Wi-Fi/GPS (±${accMeter}m)`
+            : `${sumberLabel} Real-Time Terkunci`
+        );
+        return;
+      }
+
+      if (accMeter !== null && accMeter > MAX_ACCURACY_TRACKING_METERS) {
+        setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
+        return;
+      }
+
+      setGpsStatusText(
+        accMeter !== null
+          ? `${sumberLabel} Aktif (±${accMeter}m)`
+          : `${sumberLabel} Real-Time Aktif`
+      );
+
+      const prevFiltered = lastFilteredPosRef.current || {
+        lat: latitude,
+        lng: longitude,
+        timestamp: now,
+      };
+      const alpha =
+        accMeter !== null && accMeter <= 8
+          ? 0.7
+          : accMeter !== null && accMeter <= 15
+          ? 0.5
+          : 0.35;
+
+      const smoothLat = prevFiltered.lat + alpha * (latitude - prevFiltered.lat);
+      const smoothLng = prevFiltered.lng + alpha * (longitude - prevFiltered.lng);
+
+      const deltaKm = calculateDistanceKm(
+        prevFiltered.lat,
+        prevFiltered.lng,
+        smoothLat,
+        smoothLng
+      );
+      const deltaMeter = deltaKm * 1000;
+      const deltaSec = Math.max((now - prevFiltered.timestamp) / 1000, 0.5);
+
+      const sensorSpeedKmh =
+        typeof speed === "number" && speed >= 0 ? speed * 3.6 : null;
+      const calcSpeedKmh = (deltaKm / deltaSec) * 3600;
+      const effectiveSpeedKmh =
+        sensorSpeedKmh !== null ? sensorSpeedKmh : calcSpeedKmh;
+
+      const maxRealisticKmh = activityModeRef.current === "Pelari" ? 32 : 140;
+      if (calcSpeedKmh > maxRealisticKmh && deltaMeter > 15) {
+        return;
+      }
+
+      const sedangBergerak =
+        sensorSpeedKmh !== null
+          ? sensorSpeedKmh >= 2.5
+          : deltaMeter >= STATIC_DEADZONE_METERS;
+      const ambangMeter = sedangBergerak
+        ? MOVING_DEADZONE_METERS
+        : STATIC_DEADZONE_METERS;
+
+      if (deltaMeter < ambangMeter) {
+        if (now - lastMovementTimeRef.current > 3500) {
+          setCurrentSpeedKmh(0);
+        }
+        return;
+      }
+
+      const nextCoord = {
+        lat: Number(smoothLat.toFixed(6)),
+        lng: Number(smoothLng.toFixed(6)),
+      };
+
+      lastFilteredPosRef.current = { ...nextCoord, timestamp: now };
+      lastMovementTimeRef.current = now;
+      setCurrentPos(nextCoord);
+      setDistanceKm((d) => d + deltaKm);
+      setRoutePath((path) => [...path, nextCoord]);
+      setCurrentSpeedKmh(
+        Number(Math.min(effectiveSpeedKmh, maxRealisticKmh).toFixed(1))
+      );
+    },
+    []
+  );
+
+  // 0. NATIVE ANDROID KEEP-ALIVE FOREGROUND SERVICE (Berhenti hanya saat Pause/Stop)
+  useEffect(() => {
+    if (!isNativePlatform) return;
+
+    if (status === "running") {
+      TrackingKeepAlive.start({
+        title: "BAYNET TRACKER • Sedang Melacak",
+        message: "Pelacakan aktif di latar belakang. Tekan Jeda untuk berhenti.",
+      }).catch(() => {});
+    } else {
+      TrackingKeepAlive.stop().catch(() => {});
+    }
+  }, [isNativePlatform, status]);
+
+  // 1. NATIVE ANDROID BACKGROUND GEOLOCATION (Berjalan penuh meski keluar/layar mati)
+  useEffect(() => {
+    if (!isNativePlatform) return;
+
+    const hentikanWatcherNative = async () => {
+      if (nativeWatcherIdRef.current) {
+        try {
+          await BackgroundGeolocation.removeWatcher({
+            id: nativeWatcherIdRef.current,
+          });
+        } catch {}
+        nativeWatcherIdRef.current = null;
+      }
+    };
+
+    if (isSimulation || status !== "running") {
+      hentikanWatcherNative();
+      return;
+    }
+
+    let dibatalkan = false;
+
+    const mulaiWatcherNative = async () => {
+      try {
+        setNotifAktif(true);
+        const watcherId = await BackgroundGeolocation.addWatcher(
+          {
+            backgroundTitle: "BAYNET TRACKER • Sedang Melacak",
+            backgroundMessage: "Pelacakan lokasi aktif di latar belakang.",
+            requestPermissions: true,
+            stale: false,
+            distanceFilter: 3,
+          },
+          (location, error) => {
+            if (error) {
+              if (error.code === "NOT_AUTHORIZED") {
+                setGpsStatusText("Izin Lokasi Sepanjang Waktu Belum Aktif");
+              } else {
+                setGpsStatusText(`GPS Native: ${error.code || error.message}`);
+              }
+              return;
+            }
+            if (!location) return;
+
+            prosesKoordinatMasuk(
+              location.latitude,
+              location.longitude,
+              location.accuracy,
+              location.speed,
+              location.time || Date.now(),
+              "GPS Native"
+            );
+          }
+        );
+
+        if (dibatalkan) {
+          await BackgroundGeolocation.removeWatcher({ id: watcherId });
+        } else {
+          nativeWatcherIdRef.current = watcherId;
+        }
+      } catch (err) {
+        setGpsStatusText(`Gagal memulai GPS Native: ${err.message}`);
+      }
+    };
+
+    mulaiWatcherNative();
+
+    return () => {
+      dibatalkan = true;
+      hentikanWatcherNative();
+    };
+  }, [isNativePlatform, isSimulation, status, prosesKoordinatMasuk]);
+
+  // 2. BROWSER / STANDBY GPS TRACKING
   useEffect(() => {
     if (isSimulation) {
       if (watchIdRef.current !== null && navigator.geolocation) {
@@ -428,153 +607,27 @@ export default function App() {
     }
 
     if (!("geolocation" in navigator)) {
-      setGpsStatusText("GPS Browser Tidak Didukung");
+      setGpsStatusText("GPS Tidak Didukung");
       return;
     }
 
     setGpsStatusText("Mencari Sinyal Satelit...");
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
-        const { latitude, longitude, accuracy, speed } = pos.coords;
-        const now = pos.timestamp || Date.now();
-        const accMeter = typeof accuracy === "number" ? Math.round(accuracy) : null;
+        // Saat di APK Android dan status running, serahkan 100% ke BackgroundGeolocation
+        if (isNativePlatform && statusRef.current === "running") return;
 
-        if (accMeter !== null) {
-          setGpsAccuracy(accMeter);
-        }
-
-        // 1. Kunci titik awal jika akurasi <= 80m
-        if (!hasRealGpsLockRef.current) {
-          if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
-            setGpsStatusText(`Menunggu Sinyal (±${accMeter}m)...`);
-            return;
-          }
-
-          const initialCoord = {
-            lat: Number(latitude.toFixed(6)),
-            lng: Number(longitude.toFixed(6)),
-          };
-          hasRealGpsLockRef.current = true;
-          lastFilteredPosRef.current = { ...initialCoord, timestamp: now };
-          lastMovementTimeRef.current = now;
-          setCurrentPos(initialCoord);
-          if (statusRef.current === "idle") {
-            setRoutePath([initialCoord]);
-          }
-          setGpsStatusText(
-            accMeter !== null
-              ? accMeter <= MAX_ACCURACY_TRACKING_METERS
-                ? `GPS Terkunci (±${accMeter}m)`
-                : `Lokasi Wi-Fi/GPS (±${accMeter}m)`
-              : "GPS Real-Time Terkunci"
-          );
-          return;
-        }
-
-        // 2. Saat IDLE, izinkan pembaruan titik sampai ±80m
-        if (statusRef.current !== "running") {
-          if (accMeter !== null && accMeter > MAX_ACCURACY_IDLE_METERS) {
-            setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
-            return;
-          }
-
-          const nextIdleCoord = {
-            lat: Number(latitude.toFixed(6)),
-            lng: Number(longitude.toFixed(6)),
-          };
-          lastFilteredPosRef.current = { ...nextIdleCoord, timestamp: now };
-          setCurrentPos(nextIdleCoord);
-          if (statusRef.current === "idle") {
-            setRoutePath([nextIdleCoord]);
-          }
-          setGpsStatusText(
-            accMeter !== null
-              ? accMeter <= MAX_ACCURACY_TRACKING_METERS
-                ? `GPS Terkunci (±${accMeter}m)`
-                : `Lokasi Wi-Fi/GPS (±${accMeter}m)`
-              : "GPS Real-Time Terkunci"
-          );
-          return;
-        }
-
-        // 3. Saat RUNNING, tolak sinyal buram > 30m
-        if (accMeter !== null && accMeter > MAX_ACCURACY_TRACKING_METERS) {
-          setGpsStatusText(`Sinyal Lemah (±${accMeter}m)`);
-          return;
-        }
-
-        setGpsStatusText(
-          accMeter !== null ? `GPS Terkunci (±${accMeter}m)` : "GPS Real-Time Terkunci"
+        prosesKoordinatMasuk(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          pos.coords.accuracy,
+          pos.coords.speed,
+          pos.timestamp || Date.now(),
+          "GPS"
         );
-
-        // 4. EMA Smoothing
-        const prevFiltered = lastFilteredPosRef.current || {
-          lat: latitude,
-          lng: longitude,
-          timestamp: now,
-        };
-        const alpha =
-          accMeter !== null && accMeter <= 8
-            ? 0.7
-            : accMeter !== null && accMeter <= 15
-            ? 0.5
-            : 0.35;
-
-        const smoothLat = prevFiltered.lat + alpha * (latitude - prevFiltered.lat);
-        const smoothLng = prevFiltered.lng + alpha * (longitude - prevFiltered.lng);
-
-        const deltaKm = calculateDistanceKm(
-          prevFiltered.lat,
-          prevFiltered.lng,
-          smoothLat,
-          smoothLng
-        );
-        const deltaMeter = deltaKm * 1000;
-        const deltaSec = Math.max((now - prevFiltered.timestamp) / 1000, 0.5);
-
-        const sensorSpeedKmh =
-          typeof speed === "number" && speed >= 0 ? speed * 3.6 : null;
-        const calcSpeedKmh = (deltaKm / deltaSec) * 3600;
-        const effectiveSpeedKmh =
-          sensorSpeedKmh !== null ? sensorSpeedKmh : calcSpeedKmh;
-
-        const maxRealisticKmh = activityModeRef.current === "Pelari" ? 32 : 140;
-        if (calcSpeedKmh > maxRealisticKmh && deltaMeter > 15) {
-          return;
-        }
-
-        // 5. Deadzone Anti-Drift saat diam
-        const sedangBergerak =
-          sensorSpeedKmh !== null
-            ? sensorSpeedKmh >= 2.5
-            : deltaMeter >= STATIC_DEADZONE_METERS;
-        const ambangMeter = sedangBergerak
-          ? MOVING_DEADZONE_METERS
-          : STATIC_DEADZONE_METERS;
-
-        if (deltaMeter < ambangMeter) {
-          if (now - lastMovementTimeRef.current > 3500) {
-            setCurrentSpeedKmh(0);
-          }
-          return;
-        }
-
-        const nextCoord = {
-          lat: Number(smoothLat.toFixed(6)),
-          lng: Number(smoothLng.toFixed(6)),
-        };
-
-        lastFilteredPosRef.current = { ...nextCoord, timestamp: now };
-        lastMovementTimeRef.current = now;
-        setCurrentPos(nextCoord);
-        setDistanceKm((d) => d + deltaKm);
-        setRoutePath((path) => [...path, nextCoord]);
-        const finalSpeed = Number(
-          Math.min(effectiveSpeedKmh, maxRealisticKmh).toFixed(1)
-        );
-        setCurrentSpeedKmh(finalSpeed);
       },
       (err) => {
+        if (isNativePlatform && statusRef.current === "running") return;
         setGpsStatusText(`Izin GPS: ${err.message || "Ditolak"}`);
       },
       { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
@@ -586,7 +639,7 @@ export default function App() {
         watchIdRef.current = null;
       }
     };
-  }, [isSimulation]);
+  }, [isSimulation, isNativePlatform, prosesKoordinatMasuk]);
 
   // Timer Akurat Berbasis Timestamp & GPS Simulation Loop
   useEffect(() => {
@@ -605,8 +658,7 @@ export default function App() {
       const detikAktual = Math.floor(totalMs / 1000);
       setElapsedSeconds(detikAktual);
 
-      // Perbarui angka jarak di notifikasi setiap 10 detik
-      if (detikAktual > 0 && detikAktual % 10 === 0) {
+      if (!isNativePlatform && detikAktual > 0 && detikAktual % 10 === 0) {
         tampilkanNotifikasiTracking(
           "running",
           distanceKmRef.current,
@@ -653,7 +705,7 @@ export default function App() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [status, isSimulation, activityMode, tampilkanNotifikasiTracking]);
+  }, [status, isSimulation, activityMode, isNativePlatform, tampilkanNotifikasiTracking]);
 
   const handleStartOrResume = () => {
     if (status === "idle") {
@@ -691,6 +743,9 @@ export default function App() {
     }
     setStatus("paused");
     setCurrentSpeedKmh(0);
+    if (isNativePlatform) {
+      TrackingKeepAlive.stop().catch(() => {});
+    }
     tampilkanNotifikasiTracking("paused", distanceKm, activityMode);
   };
 
@@ -889,12 +944,14 @@ export default function App() {
                   <div className="flex items-center gap-2 text-[#5EEAD4] font-semibold">
                     <Bell className="w-3.5 h-3.5 animate-bounce" />
                     <span>
-                      {notifAktif
+                      {isNativePlatform
+                        ? "Background GPS Service aktif di bilah status"
+                        : notifAktif
                         ? "Notifikasi pelacakan aktif di bilah status"
                         : "Pelacakan aktif (sesi tersimpan otomatis)"}
                     </span>
                   </div>
-                  {!notifAktif && "Notification" in window && (
+                  {!isNativePlatform && !notifAktif && "Notification" in window && (
                     <button
                       type="button"
                       onClick={() =>

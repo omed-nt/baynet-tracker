@@ -26,10 +26,11 @@ const MAP_TILES = {
     import.meta.env.VITE_MAP_TERRAIN_URL ||
     "https://{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}",
   streetViewCoverage:
-    "https://{s}.google.com/vt/lyrs=svv&x={x}&y={y}&z={z}",
+    "https://mts{s}.google.com/vt?pb=!1m5!1m4!1i{z}!2i{x}!3i{y}!4i256!2m8!1e2!2ssvv!4m2!1scb_client!2sapiv3!4m2!1scc!2s*211m3*211e3*212b1*213e2!3m3!3sUS!12m1!1e68!4e0",
 };
 
 const GOOGLE_SUBDOMAINS = ["mt0", "mt1", "mt2", "mt3"];
+const GOOGLE_SV_SUBDOMAINS = ["0", "1", "2", "3"];
 const STORAGE_KEY_JENIS_PETA = "baynet_jenis_peta";
 const STORAGE_KEY_TAMPILKAN_LABEL = "baynet_tampilkan_label";
 
@@ -350,11 +351,12 @@ export default function PetaBaynet({
     if (isDraggingPegman) {
       if (!svCoverageLayerRef.current) {
         svCoverageLayerRef.current = L.tileLayer(MAP_TILES.streetViewCoverage, {
-          subdomains: GOOGLE_SUBDOMAINS,
-          opacity: 0.85,
+          subdomains: GOOGLE_SV_SUBDOMAINS,
+          opacity: 0.9,
           maxZoom: 20,
-          zIndex: 400,
+          zIndex: 450,
         }).addTo(map);
+        svCoverageLayerRef.current.bringToFront();
       }
     } else {
       if (svCoverageLayerRef.current) {

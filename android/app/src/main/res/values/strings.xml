@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Baynet Tracker</string>
+    <string name="title_activity_main">Baynet Tracker</string>
+    <string name="package_name">com.baynet.tracker</string>
+    <string name="custom_url_scheme">com.baynet.tracker</string>
+</resources>
