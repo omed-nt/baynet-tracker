@@ -26,7 +26,7 @@ const MAP_TILES = {
     import.meta.env.VITE_MAP_TERRAIN_URL ||
     "https://{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}",
   streetViewCoverage:
-    "https://mts{s}.google.com/vt?pb=!1m5!1m4!1i{z}!2i{x}!3i{y}!4i256!2m8!1e2!2ssvv!4m2!1scb_client!2sapiv3!4m2!1scc!2s*211m3*211e3*212b1*213e2!3m3!3sUS!12m1!1e68!4e0",
+    "https://mts{s}.google.com/vt?pb=!1m5!1m4!1i{z}!2i{x}!3i{y}!4i256!2m8!1e2!2ssvv!4m2!1scb_client!2sapiv3!4m2!1scc!2s*211m3*211e2*212b1*213e2*211m3*211e3*212b1*213e2*211m3*211e10*212b1*213e2!3m3!3sUS!12m1!1e68!4e0",
 };
 
 const GOOGLE_SUBDOMAINS = ["mt0", "mt1", "mt2", "mt3"];

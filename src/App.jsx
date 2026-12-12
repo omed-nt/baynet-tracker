@@ -39,8 +39,9 @@ const SIMULATED_WAYPOINTS = [
 ];
 
 // Parameter Kalibrasi Presisi GPS Real-Time
-const MAX_ACCURACY_TRACKING_METERS = 30;
+const MAX_ACCURACY_TRACKING_METERS = 50;
 const MAX_ACCURACY_IDLE_METERS = 80;
+const MAX_ANTI_TELEPORT_KMH = 160;
 const STATIC_DEADZONE_METERS = 4.5;
 const MOVING_DEADZONE_METERS = 2.5;
 const KONSUMSI_BBM_KM_PER_LITER = 20;
@@ -147,6 +148,7 @@ export default function App() {
     sesiPulihan?.status === "running" ? sesiPulihan.lastResumeAt || Date.now() : null
   );
 
+  const akunSesiRef = useRef(akunSesi);
   const statusRef = useRef(status);
   const activityModeRef = useRef(activityMode);
   const distanceKmRef = useRef(distanceKm);
@@ -160,6 +162,10 @@ export default function App() {
   const hasRealGpsLockRef = useRef(Boolean(sesiPulihan && !sesiPulihan.isSimulation));
   const lastMovementTimeRef = useRef(0);
   const lastSupabaseSyncRef = useRef(0);
+
+  useEffect(() => {
+    akunSesiRef.current = akunSesi;
+  }, [akunSesi]);
 
   useEffect(() => {
     statusRef.current = status;
@@ -334,36 +340,55 @@ export default function App() {
     };
   }, [status]);
 
-  // Sinkronisasi posisi GPS Teknisi ke Supabase tiap 3 detik
+  // Pengiriman langsung posisi live ke Supabase (tidak menunggu render React saat di latar belakang)
+  const kirimPosisiLiveLangsung = useCallback(
+    (coord, { force = false, speedKmh, jarakKm, statusOverride, modeOverride } = {}) => {
+      const sesi = akunSesiRef.current;
+      if (!sesi || sesi.role !== "teknisi" || !coord) return;
+
+      const now = Date.now();
+      if (!force && now - lastSupabaseSyncRef.current < 3000) return;
+
+      lastSupabaseSyncRef.current = now;
+      const kecepatanKirim =
+        typeof speedKmh === "number" ? speedKmh : speedKmhRef.current;
+      const jarakKirim =
+        typeof jarakKm === "number" ? jarakKm : distanceKmRef.current;
+
+      supabase
+        .from("live_tracking")
+        .upsert({
+          teknisi_id: sesi.id,
+          nama: sesi.nama,
+          divisi: sesi.divisi,
+          mode: modeOverride || activityModeRef.current,
+          lat: coord.lat,
+          lng: coord.lng,
+          kecepatan: kecepatanKirim,
+          jarak_sesi_km: Number(jarakKirim.toFixed(2)),
+          status: statusOverride || statusRef.current,
+          updated_at: new Date().toISOString(),
+        })
+        .then(() => {})
+        .catch(() => {});
+    },
+    []
+  );
+
+  // Sinkronisasi segera saat status/mode/akun berubah atau saat simulasi bergerak
   useEffect(() => {
     if (!akunSesi || akunSesi.role !== "teknisi") return;
+    kirimPosisiLiveLangsung(currentPos, {
+      force: true,
+      statusOverride: status,
+      modeOverride: activityMode,
+    });
+  }, [akunSesi, status, activityMode, kirimPosisiLiveLangsung]);
 
-    const now = Date.now();
-    const jeda = now - lastSupabaseSyncRef.current;
-
-    const kirimPosisiLive = async () => {
-      lastSupabaseSyncRef.current = Date.now();
-      await supabase.from("live_tracking").upsert({
-        teknisi_id: akunSesi.id,
-        nama: akunSesi.nama,
-        divisi: akunSesi.divisi,
-        mode: activityMode,
-        lat: currentPos.lat,
-        lng: currentPos.lng,
-        kecepatan: speedKmhRef.current,
-        jarak_sesi_km: Number(distanceKmRef.current.toFixed(2)),
-        status: status,
-        updated_at: new Date().toISOString(),
-      });
-    };
-
-    if (jeda >= 3000) {
-      kirimPosisiLive();
-    } else {
-      const timer = setTimeout(kirimPosisiLive, 3000 - jeda);
-      return () => clearTimeout(timer);
-    }
-  }, [akunSesi, currentPos, status, activityMode]);
+  useEffect(() => {
+    if (!isSimulation || !akunSesi || akunSesi.role !== "teknisi") return;
+    kirimPosisiLiveLangsung(currentPos);
+  }, [isSimulation, akunSesi, currentPos, kirimPosisiLiveLangsung]);
 
   // Fungsi pemroses titik GPS (dipakai bersama oleh Native Background GPS & Browser GPS)
   const prosesKoordinatMasuk = useCallback(
@@ -392,6 +417,7 @@ export default function App() {
         if (statusRef.current === "idle") {
           setRoutePath([initialCoord]);
         }
+        kirimPosisiLiveLangsung(initialCoord, { force: true, speedKmh: 0 });
         setGpsStatusText(
           accMeter !== null
             ? accMeter <= MAX_ACCURACY_TRACKING_METERS
@@ -417,6 +443,7 @@ export default function App() {
         if (statusRef.current === "idle") {
           setRoutePath([nextIdleCoord]);
         }
+        kirimPosisiLiveLangsung(nextIdleCoord, { speedKmh: 0 });
         setGpsStatusText(
           accMeter !== null
             ? accMeter <= MAX_ACCURACY_TRACKING_METERS
@@ -468,8 +495,9 @@ export default function App() {
       const effectiveSpeedKmh =
         sensorSpeedKmh !== null ? sensorSpeedKmh : calcSpeedKmh;
 
-      const maxRealisticKmh = activityModeRef.current === "Pelari" ? 32 : 140;
-      if (calcSpeedKmh > maxRealisticKmh && deltaMeter > 15) {
+      // Filter anti-teleport hanya membuang lonjakan mustahil (>160 km/j),
+      // sehingga teknisi yang lupa ganti mode Pelari -> Motor tetap terlacak mulus.
+      if (calcSpeedKmh > MAX_ANTI_TELEPORT_KMH && deltaMeter > 25) {
         return;
       }
 
@@ -484,7 +512,15 @@ export default function App() {
       if (deltaMeter < ambangMeter) {
         if (now - lastMovementTimeRef.current > 3500) {
           setCurrentSpeedKmh(0);
+          speedKmhRef.current = 0;
         }
+        kirimPosisiLiveLangsung(
+          {
+            lat: Number(prevFiltered.lat.toFixed(6)),
+            lng: Number(prevFiltered.lng.toFixed(6)),
+          },
+          { speedKmh: speedKmhRef.current }
+        );
         return;
       }
 
@@ -492,17 +528,27 @@ export default function App() {
         lat: Number(smoothLat.toFixed(6)),
         lng: Number(smoothLng.toFixed(6)),
       };
+      const nextSpeedKmh = Number(
+        Math.min(effectiveSpeedKmh, MAX_ANTI_TELEPORT_KMH).toFixed(1)
+      );
+      const nextDistanceKm = distanceKmRef.current + deltaKm;
 
       lastFilteredPosRef.current = { ...nextCoord, timestamp: now };
       lastMovementTimeRef.current = now;
+      distanceKmRef.current = nextDistanceKm;
+      speedKmhRef.current = nextSpeedKmh;
+
       setCurrentPos(nextCoord);
-      setDistanceKm((d) => d + deltaKm);
+      setDistanceKm(nextDistanceKm);
       setRoutePath((path) => [...path, nextCoord]);
-      setCurrentSpeedKmh(
-        Number(Math.min(effectiveSpeedKmh, maxRealisticKmh).toFixed(1))
-      );
+      setCurrentSpeedKmh(nextSpeedKmh);
+
+      kirimPosisiLiveLangsung(nextCoord, {
+        speedKmh: nextSpeedKmh,
+        jarakKm: nextDistanceKm,
+      });
     },
-    []
+    [kirimPosisiLiveLangsung]
   );
 
   // 0. NATIVE ANDROID KEEP-ALIVE FOREGROUND SERVICE (Berhenti hanya saat Pause/Stop)
